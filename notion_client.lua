@@ -358,9 +358,20 @@ end
 -- API
 -- =========================================================
 
+-- All databases shared with the integration (Notion's search is paginated).
 function NotionClient:listDatabases()
-    local body = { filter = { value = "database", property = "object" } }
-    return self:request("POST", "/search", body)
+    local results, cursor = {}, nil
+    repeat
+        local body = { filter = { value = "database", property = "object" }, page_size = 100 }
+        if cursor then body.start_cursor = cursor end
+        local res, err, info = self:request("POST", "/search", body)
+        if not res then return nil, err, info end
+        for _, item in ipairs(res.results or {}) do
+            results[#results + 1] = item
+        end
+        cursor = res.has_more and res.next_cursor or nil
+    until not cursor
+    return { results = results }
 end
 
 function NotionClient:getDatabase(database_id)

@@ -2,18 +2,49 @@ local md5 = require("ffi/sha2").md5
 
 local GetHighlights = {}
 
+-- A position description that is stable across sessions (PDF positions are
+-- tables, which must not be stringified by address).
+local function positionKey(item)
+    local pos = item.pos0 or item.page
+    if type(pos) == "table" then
+        return string.format("%s:%s:%s", tostring(pos.page), tostring(pos.x), tostring(pos.y))
+    end
+    return tostring(pos or item.pageno or "")
+end
+
+-- The annotation entries, in a stable order: KOReader keeps them in a list,
+-- and a stable order keeps disambiguated highlight IDs (see below) the same on
+-- every sync.
+local function orderedItems(raw)
+    local items = {}
+    if #raw > 0 then
+        for _, v in ipairs(raw) do
+            if type(v) == "table" then items[#items + 1] = v end
+        end
+        return items
+    end
+    for _, v in pairs(raw) do
+        if type(v) == "table" then items[#items + 1] = v end
+    end
+    table.sort(items, function(a, b) return tostring(a.datetime or "") < tostring(b.datetime or "") end)
+    return items
+end
+
 -- Process the document and return a payload of book metadata and highlights
 function GetHighlights.transform(doc, raw_annotations)
     if not doc then return nil, "No document" end
-    if not raw_annotations or next(raw_annotations) == nil then return nil, "No annotations" end
+    if type(raw_annotations) ~= "table" or next(raw_annotations) == nil then return nil, "No annotations" end
 
     -- 1. Get Book Metadata
-    local props = doc:getProps()
+    local ok_props, props = pcall(function() return doc:getProps() end)
+    if not ok_props or type(props) ~= "table" then
+        props = {}
+    end
 
     local book_title = nil
     
     -- Try to get title from props
-    if props and props.title then
+    if props.title then
         book_title = props.title
     end
     
@@ -61,7 +92,7 @@ function GetHighlights.transform(doc, raw_annotations)
     book_title = book_title or "Unknown Title"
     
     -- Try multiple casing/plural variations for safety
-    local raw_author = props and (props.authors or props.author or props.Authors or props.Author) or nil
+    local raw_author = props.authors or props.author or props.Authors or props.Author
     local book_author = "Unknown Author"
     
     if type(raw_author) == "table" then
@@ -74,13 +105,13 @@ function GetHighlights.transform(doc, raw_annotations)
     -- Extract ISBN robustly
     -- Log shows: identifiers=google:...\nisbn:978...
     local book_isbn = props.isbn
-    if not book_isbn and props.identifiers then
+    if not book_isbn and type(props.identifiers) == "string" then
         -- Lowercase and look for "isbn:" anywhere (handling newlines)
         local ids = props.identifiers:lower()
         -- Match isbn: followed by digits/dashes/x, possibly after a newline or start
         book_isbn = ids:match("isbn:(%d[%d%-]*[xX]?)")
     end
-    book_isbn = book_isbn or ""
+    book_isbn = book_isbn and tostring(book_isbn) or ""
 
     -- Extract Language
     -- Log shows: language=en
@@ -103,6 +134,7 @@ function GetHighlights.transform(doc, raw_annotations)
     elseif props.pages then
         total_pages = props.pages
     end
+    total_pages = tonumber(total_pages) or 0
 
     -- Start Reading Date
     -- If doc.info.summary is missing, we try fallback to 'created_at' of the first highlight
@@ -118,8 +150,8 @@ function GetHighlights.transform(doc, raw_annotations)
     
     local first_highlight_date = nil
     
-    for _, item in pairs(raw_annotations) do
-        -- Generate ID: md5(filepath + datetime)
+    local used_ids = {}
+    for _, item in ipairs(orderedItems(raw_annotations)) do
         local created_at = item.datetime or ""
         
         -- Capture first highlight date as fallback for start_reading
@@ -129,8 +161,22 @@ function GetHighlights.transform(doc, raw_annotations)
              end
         end
 
-        local id_source = file_path .. created_at
-        local unique_id = md5(id_source)
+        -- The ID must be the same on every sync, so it comes from the file and
+        -- the creation time. Two highlights made in the same second (or without
+        -- a timestamp) would share it, and all but one would never reach
+        -- Notion; those get an ID that also covers their text and position.
+        -- The first keeps the plain ID so it still matches its existing row.
+        local unique_id = md5(file_path .. created_at)
+        if used_ids[unique_id] then
+            local base = unique_id
+            unique_id = md5(file_path .. created_at .. "\0" .. tostring(item.text or "") .. "\0" .. positionKey(item))
+            local n = 1
+            while used_ids[unique_id] do
+                n = n + 1
+                unique_id = md5(base .. "\0" .. n)
+            end
+        end
+        used_ids[unique_id] = true
 
         -- Handle Updated At logic
         local updated_at = item.datetime_updated

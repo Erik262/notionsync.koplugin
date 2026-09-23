@@ -12,7 +12,7 @@ local Dispatcher = require("dispatcher")
 -- cannot serve a stale or wrong version from another plugin.
 for _, name in ipairs({
     "custom_logger", "menus", "get_highlights", "notion_client",
-    "sync_manager", "sync_progress_dialog", "sync_state_store", "sync_decision",
+    "sync_manager", "sync_progress_dialog", "sync_state_store",
     "update_manager",
 }) do
     package.loaded[name] = nil
@@ -38,6 +38,27 @@ end
 local function joinPath(...)
     local parts = { ... }
     return table.concat(parts, "/")
+end
+
+-- Write a file so that a crash or power loss mid-write leaves either the old
+-- or the new contents, never a truncated file.
+local function writeFileAtomic(path, contents)
+    local tmp = path .. ".tmp"
+    local f, err = io.open(tmp, "w")
+    if not f then return nil, err end
+    local ok, write_err = f:write(contents)
+    if ok then ok, write_err = f:flush() end
+    f:close()
+    if not ok then
+        os.remove(tmp)
+        return nil, write_err
+    end
+    local renamed, rename_err = os.rename(tmp, path)
+    if not renamed then
+        os.remove(tmp)
+        return nil, rename_err
+    end
+    return true
 end
 
 local function loadLuaTable(path)
@@ -87,12 +108,6 @@ function NotionSync:init()
     self.legacy_credentials_file = joinPath(self.plugin_dir, "notion_credentials.lua")
     self.credentials_file = self:getCredentialsPath()
     self.sync_state_file = joinPath(self.plugin_dir, "sync_state.lua")
-
-    -- Diagnostic: write a marker file so we can confirm this code version ran
-    pcall(function()
-        local f = io.open(joinPath(self.plugin_dir, "LOADED_OK"), "w")
-        if f then f:write(os.date("%Y-%m-%d %H:%M:%S")); f:close() end
-    end)
 
     self.ui.menu:registerToMainMenu(self)
     self:loadConfig()
@@ -153,7 +168,13 @@ function NotionSync:loadConfig()
     if file then
         local content = file:read("*a")
         file:close()
-        local loaded = json.decode(content)
+        local ok, loaded = pcall(json.decode, content)
+        if not ok or type(loaded) ~= "table" then
+            -- A damaged config must not stop the plugin from loading; it is
+            -- rewritten with defaults below.
+            logger.warn("NotionSync: Ignoring unreadable config.json: " .. tostring(loaded))
+            loaded = nil
+        end
         if loaded then
             if loaded.database_id ~= nil then
                 self.config.database_id = loaded.database_id or ""
@@ -220,44 +241,48 @@ function NotionSync:loadConfig()
 end
 
 function NotionSync:saveConfig()
-    local runtime_file = io.open(self.config_file, "w")
-    if runtime_file then
-        runtime_file:write(json.encode({
-            notion_version = self.config.notion_version or "2022-06-28",
-            metadata_sync = self.config.metadata_sync and true or false,
-            auto_update_check = self.config.auto_update_check ~= false,
-            skipped_version = self.config.skipped_version or "",
-            last_update_check = self.config.last_update_check or 0
-        }))
-        runtime_file:close()
-    else
+    local ok, err = writeFileAtomic(self.config_file, json.encode({
+        notion_version = self.config.notion_version or "2022-06-28",
+        metadata_sync = self.config.metadata_sync and true or false,
+        auto_update_check = self.config.auto_update_check ~= false,
+        skipped_version = self.config.skipped_version or "",
+        last_update_check = self.config.last_update_check or 0
+    }))
+    if not ok then
+        logger.err("NotionSync: Could not save config.json: " .. tostring(err))
         self:notify("Error saving config.json")
         return
     end
 
-    local credentials_file = io.open(self.credentials_file, "w")
-    if credentials_file then
-        credentials_file:write(string.format(
-            "return {\n    notion_token = %q,\n    database_id = %q,\n    notion_version = %q,\n}\n",
-            self.config.notion_token or "",
-            self.config.database_id or "",
-            self.config.notion_version or "2022-06-28"
-        ))
-        credentials_file:close()
-        if self.config.notion_token and self.config.notion_token ~= "" then
-            self.client = NotionClient:new(self.config)
-        else
-            self.client = nil
-        end
+    ok, err = writeFileAtomic(self.credentials_file, string.format(
+        "return {\n    notion_token = %q,\n    database_id = %q,\n    notion_version = %q,\n}\n",
+        self.config.notion_token or "",
+        self.config.database_id or "",
+        self.config.notion_version or "2022-06-28"
+    ))
+    if not ok then
+        logger.err("NotionSync: Could not save credentials: " .. tostring(err))
+        self:notify("Error saving Notion credentials")
+        return
+    end
+
+    if self.config.notion_token and self.config.notion_token ~= "" then
+        self.client = NotionClient:new(self.config)
     else
-        self:notify("Error saving notion_credentials.lua")
+        self.client = nil
     end
 end
 
 function NotionSync:loadSyncState()
     local state, err = SyncStateStore.load(self.sync_state_file)
     if not state then
-        logger.warn("NotionSync: Could not load sync state: " .. tostring(err))
+        -- Set the unreadable file aside rather than overwriting it on the next
+        -- save; the mappings are rebuilt from Notion on the next sync.
+        local backup = self.sync_state_file .. ".bad"
+        os.remove(backup)
+        local moved = os.rename(self.sync_state_file, backup)
+        logger.warn("NotionSync: Could not load sync state: " .. tostring(err)
+            .. (moved and ("; moved it to " .. backup) or ""))
         self.sync_state = { books = {} }
         return
     end
@@ -431,10 +456,12 @@ function NotionSync:promptForDatabase(parent_menu)
         local db_menu -- Forward declaration
 
         for _, item in ipairs(res.results) do
-            local title = "Untitled"
-            if item.title and item.title[1] then
-                title = item.title[1].plain_text
+            local parts = {}
+            for _, segment in ipairs(item.title or {}) do
+                parts[#parts + 1] = segment.plain_text or ""
             end
+            local title = table.concat(parts)
+            if title == "" then title = "Untitled" end
             
             table.insert(db_list, {
                 text = title,
@@ -830,179 +857,250 @@ function NotionSync:withManagedWifi(sync_mode, sync_func)
 end
 
 -- Helper function to calculate progress from document
-local function calculateProgress(doc)
-    local progress = 0
-    pcall(function()
-         -- 1. Try calculation from summary OR direct methods (Stronger Doc Option)
-         local current_page = 0
-         local total_pages = 0
-         
-         -- Try getting pages from summary
-         if doc.info and doc.info.summary then
-             current_page = doc.info.summary.curr_page or 0
-             total_pages = doc.info.summary.num_pages or 0
-         end
+local function openDocSettings(file_path)
+    local ok, doc_settings = pcall(function()
+        return require("docsettings"):open(file_path)
+    end)
+    return ok and doc_settings or nil
+end
 
-         -- If summary missing/zero, try direct doc methods/properties
-         if total_pages == 0 and doc.getTotalPages then
-             total_pages = doc:getTotalPages()
-         elseif total_pages == 0 and doc.info and doc.info.number_of_pages then
-             total_pages = doc.info.number_of_pages
-         end
-         
-         if current_page == 0 and doc.getCurrentPage then
-             current_page = doc:getCurrentPage()
-         end
-         
-         if total_pages > 0 and current_page > 0 then
-             progress = math.floor((current_page / total_pages) * 100) / 100
-         end
-         
-         -- 2. Fallback: Try reading pre-calculated percent from settings or props OR FILE
-         if progress == 0 then
-             local pf = nil
-             if doc.settings and doc.settings.percent_finished then pf = doc.settings.percent_finished end
-             if not pf and doc.percent_finished then pf = doc.percent_finished end
-             if not pf and doc.props and doc.props.percent_finished then pf = doc.props.percent_finished end
-             
-             if pf then
-                progress = math.floor(pf * 100) / 100
-             end
-         end
-         
-         -- 3. PLAN B: File Read
-         if progress == 0 and doc.file then
-            local sdr_path = doc.file .. ".sdr"
-            local meta_name = "metadata" .. (doc.file:match("%.([^%.]+)$") or "") .. ".lua"
-            local meta_path = sdr_path .. "/" .. meta_name
-            
-            -- Check file existence via lfs
-            local lfs = require("libs/libkoreader-lfs")
-            if lfs.attributes(meta_path) then
-                 pcall(function()
-                     local chunk = loadfile(meta_path)
-                     if chunk then
-                         local meta_data = chunk()
-                         if meta_data and meta_data.percent_finished then
-                             progress = math.floor(meta_data.percent_finished * 100) / 100
-                         end
-                     end
-                 end)
+-- Reading progress between 0 and 1, rounded down to two decimals.
+-- A book opened only for syncing sits on its first page, so for those only the
+-- saved reading position is meaningful (from_saved_position).
+local function calculateProgress(doc, from_saved_position)
+    local progress
+
+    if not from_saved_position then
+        pcall(function()
+            local current_page, total_pages = 0, 0
+            if doc.info and doc.info.summary then
+                current_page = tonumber(doc.info.summary.curr_page) or 0
+                total_pages = tonumber(doc.info.summary.num_pages) or 0
+            end
+            if total_pages == 0 and doc.getTotalPages then
+                total_pages = tonumber(doc:getTotalPages()) or 0
+            elseif total_pages == 0 and doc.info and doc.info.number_of_pages then
+                total_pages = tonumber(doc.info.number_of_pages) or 0
+            end
+            if current_page == 0 and doc.getCurrentPage then
+                current_page = tonumber(doc:getCurrentPage()) or 0
+            end
+            if total_pages > 0 and current_page > 0 then
+                progress = current_page / total_pages
+            end
+        end)
+    end
+
+    if not progress then
+        local pf = (doc.settings and doc.settings.percent_finished)
+            or doc.percent_finished
+            or (doc.props and doc.props.percent_finished)
+        if not pf and doc.file then
+            -- DocSettings knows where the sidecar file lives (next to the book,
+            -- or in KOReader's central metadata folder, depending on settings).
+            local doc_settings = openDocSettings(doc.file)
+            pf = doc_settings and doc_settings:readSetting("percent_finished")
+        end
+        progress = tonumber(pf)
+    end
+
+    if not progress or progress ~= progress then return 0 end
+    progress = math.max(0, math.min(1, progress))
+    return math.floor(progress * 100) / 100
+end
+
+-- True if a legacy bookmark's text is KOReader's automatic label rather than a
+-- note the user wrote.
+local function isAutoBookmarkText(text, highlighted_text)
+    return text == highlighted_text or text:match("^Page %S+ .* @ %d%d%d%d%-%d%d%-%d%d") ~= nil
+end
+
+-- A book's annotations as stored in its sidecar settings. Current KOReader
+-- keeps one "annotations" list. Books not opened since the 2024 migration
+-- still have the older "bookmarks" + "highlight" pair, converted here the way
+-- KOReader converts them (text in bookmark.notes, the user's note in .text).
+local function readAnnotations(doc_settings)
+    local annotations = doc_settings:readSetting("annotations")
+    if type(annotations) == "table" and next(annotations) ~= nil then
+        return annotations
+    end
+
+    local bookmarks = doc_settings:readSetting("bookmarks")
+    local highlights = doc_settings:readSetting("highlight")
+    bookmarks = type(bookmarks) == "table" and bookmarks or {}
+    highlights = type(highlights) == "table" and highlights or {}
+
+    -- Page number and text of each legacy highlight, by creation time.
+    local by_datetime = {}
+    for pageno, list in pairs(highlights) do
+        if type(list) == "table" then
+            for _, hl in ipairs(list) do
+                if type(hl) == "table" and hl.datetime then
+                    by_datetime[hl.datetime] = { pageno = tonumber(pageno), text = hl.text, chapter = hl.chapter }
+                end
             end
         end
-    end) 
-    return progress
+    end
+
+    local converted, seen = {}, {}
+    for _, bm in ipairs(bookmarks) do
+        if type(bm) == "table" and bm.highlighted and bm.datetime then
+            local hl = by_datetime[bm.datetime] or {}
+            local note
+            if type(bm.text) == "string" and bm.text ~= "" and not isAutoBookmarkText(bm.text, bm.notes) then
+                note = bm.text
+            end
+            converted[#converted + 1] = {
+                datetime = bm.datetime,
+                text = bm.notes or hl.text,
+                note = note,
+                chapter = bm.chapter or hl.chapter,
+                pageno = hl.pageno or (type(bm.page) == "number" and bm.page or nil),
+            }
+            seen[bm.datetime] = true
+        end
+    end
+    -- Very old highlights that were never added to the bookmarks list.
+    for datetime, hl in pairs(by_datetime) do
+        if not seen[datetime] then
+            converted[#converted + 1] = { datetime = datetime, text = hl.text, chapter = hl.chapter, pageno = hl.pageno }
+        end
+    end
+    table.sort(converted, function(a, b) return a.datetime < b.datetime end)
+    return converted
 end
 
 local function loadAnnotationsForPath(file_path)
-    if not file_path then
-        return nil
-    end
-
-    local DocSettings = require("docsettings")
-    local doc_settings = DocSettings:open(file_path)
-    if not doc_settings then
-        return nil
-    end
-
-    local candidates = {
-        "annotations",
-        "highlight",
-        "highlights",
-        "bookmarks",
-    }
-
-    for _, key in ipairs(candidates) do
-        local value = doc_settings:readSetting(key)
-        if type(value) == "table" and next(value) ~= nil then
-            return value
-        end
-    end
-
-    return {}
+    if not file_path then return nil end
+    local doc_settings = openDocSettings(file_path)
+    if not doc_settings then return nil end
+    return readAnnotations(doc_settings)
 end
 
--- Helper function to sync ONE book (takes doc and annotations)
-function NotionSync:syncOneBook(doc, annotations, yield_func)
-    if not doc then 
+-- Everything syncing needs from a book, read from its sidecar settings instead
+-- of opening the book: opening and parsing every book made Sync All slow and
+-- memory-hungry. KOReader stores doc_props as exactly document:getProps() when
+-- a book is opened, so titles match a single-book sync of the same file.
+local function docFromSettings(file_path, doc_settings)
+    local props = doc_settings:readSetting("doc_props")
+    if type(props) ~= "table" or type(props.title) ~= "string" or props.title == "" then
+        return nil
+    end
+    local summary = doc_settings:readSetting("summary")
+    return {
+        file = file_path,
+        getProps = function() return props end,
+        info = {
+            number_of_pages = doc_settings:readSetting("doc_pages"),
+            summary = type(summary) == "table" and summary or nil,
+        },
+        settings = { percent_finished = doc_settings:readSetting("percent_finished") },
+    }
+end
+
+-- Returns a document-like object for syncing, and whether a real document was
+-- opened (which the caller must close).
+local function loadBookForSync(file_path)
+    local lfs = require("libs/libkoreader-lfs")
+    if not lfs.attributes(file_path, "mode") then
+        logger.warn("NotionSync: File does not exist: " .. tostring(file_path))
+        return nil, false
+    end
+
+    local doc_settings = openDocSettings(file_path)
+    local doc = doc_settings and docFromSettings(file_path, doc_settings)
+    if doc then return doc, false end
+
+    -- No saved metadata: open the book itself (slow, but only for these).
+    pcall(function()
+        doc = require("document/documentregistry"):openDocument(file_path)
+        if doc and doc.loadDocument then
+            pcall(doc.loadDocument, doc)
+        end
+        if doc and not doc.file then
+            doc.file = file_path
+        end
+    end)
+    return doc, doc ~= nil
+end
+
+-- Sync one book. opts.skip_unchanged / opts.from_saved_position are used by
+-- Sync All (see SyncManager.sync and calculateProgress).
+function NotionSync:syncOneBook(doc, annotations, yield_func, opts)
+    opts = opts or {}
+    if not doc then
         return { success = false, msg = "No document" }
     end
-    
+
     local payload, err = GetHighlights.transform(doc, annotations)
-    
-    if not payload then 
+    if not payload then
         return { success = false, msg = err or "Error extracting highlights" }
     end
 
-    payload.progress = calculateProgress(doc)
+    payload.progress = calculateProgress(doc, opts.from_saved_position)
 
     local result = SyncManager.sync(
         self.client,
         payload,
         nil,
         yield_func,
-        self:getBookSyncState(doc.file)
+        self:getBookSyncState(doc.file),
+        { skip_unchanged = opts.skip_unchanged }
     )
 
-    if result and result.success and result.next_state then
+    if result and result.success and result.next_state and not result.unchanged then
         self:saveBookSyncState(doc.file, result.next_state)
     end
 
     return result
 end
 
--- Get all books from history
+-- Files in KOReader's reading history, most recent first.
 function NotionSync:getAllBooks()
-    local books = {}
-    
-    -- Try to load history.lua file directly
-    local history_paths = {
-        "./history.lua",
-        "history.lua",
-        os.getenv("HOME") .. "/.local/share/koreader/history.lua",
-        "/koreader/history.lua",
-    }
-    
-    local history_data = nil
-    
-    -- Try to load history file from various possible locations
-    for _, path in ipairs(history_paths) do
-        local lfs = require("libs/libkoreader-lfs")
-        if lfs.attributes(path) then
+    local entries
+    pcall(function()
+        local ReadHistory = require("readhistory")
+        if ReadHistory.reload then ReadHistory:reload() end
+        entries = ReadHistory.hist
+    end)
+
+    if type(entries) ~= "table" or next(entries) == nil then
+        entries = nil
+        local paths = {}
+        pcall(function()
+            paths[#paths + 1] = require("datastorage"):getDataDir() .. "/history.lua"
+        end)
+        paths[#paths + 1] = "./history.lua"
+        local home = os.getenv("HOME")
+        if home and home ~= "" then
+            paths[#paths + 1] = home .. "/.local/share/koreader/history.lua"
+        end
+        for _, path in ipairs(paths) do
             local chunk = loadfile(path)
             if chunk then
-                local success, result = pcall(chunk)
-                if success and result then
-                    history_data = result
+                local ok, result = pcall(chunk)
+                if ok and type(result) == "table" then
+                    entries = result
                     break
                 end
             end
         end
     end
-    
-    -- Fallback: try using History module if direct file loading fails
-    if not history_data then
-        pcall(function()
-            local History = require("ui/data/history")
-            if History then
-                history_data = History:getHistory()
-            end
-        end)
-    end
-    
-    -- Extract file paths from history data
-    if history_data then
-        for _, item in pairs(history_data) do
-            local file_path = type(item) == "table" and (item.file or item.path or item.filename) or nil
-            if file_path and file_path ~= "" then
-                table.insert(books, file_path)
-            elseif type(item) == "string" and item ~= "" then
-                table.insert(books, item)
-            end
+
+    local books, seen = {}, {}
+    local iterate = (entries and #entries > 0) and ipairs or pairs
+    for _, item in iterate(entries or {}) do
+        local file_path = type(item) == "table" and (item.file or item.path or item.filename) or item
+        if type(file_path) == "string" and file_path ~= "" and not seen[file_path] then
+            seen[file_path] = true
+            books[#books + 1] = file_path
         end
     end
-    
     return books
+end
+
+local function bookName(file_path)
+    return file_path and (file_path:match("([^/]+)$") or file_path) or ""
 end
 
 -- Sync current book to notion
@@ -1015,13 +1113,13 @@ function NotionSync:onSyncRequested()
 
     local doc = self.ui.document
     local annotations = self.ui.annotation and self.ui.annotation.annotations
-    
+
     if not doc then
         self:notify("No document open")
         return
     end
-    
-    if (not annotations or next(annotations) == nil) and doc and doc.file then
+
+    if (not annotations or next(annotations) == nil) and doc.file then
         annotations = loadAnnotationsForPath(doc.file)
     end
 
@@ -1031,7 +1129,7 @@ function NotionSync:onSyncRequested()
     end
 
     self:withManagedWifi("single", function(dialog_ref)
-        local book_name = doc.file and (doc.file:match("([^/]+)$") or doc.file) or ""
+        local book_name = bookName(doc.file)
 
         self:updateProgressPopup(dialog_ref, {
             mode = "single",
@@ -1060,89 +1158,42 @@ function NotionSync:onSyncRequested()
         local result = self:syncOneBook(doc, annotations, yield_func)
 
         if result.success then
+            local failed = result.failed or 0
             self:updateProgressPopup(dialog_ref, {
                 mode = "single",
                 stage = "complete",
-                completed_books = 0,
-                total_books = 0,
-                current_book = doc.file and (doc.file:match("([^/]+)$") or doc.file) or "",
+                current_book = book_name,
                 new_count = result.new or 0,
                 updated_count = result.updated or 0,
-                failed_count = 0,
+                failed_count = failed,
             })
             coroutine.yield()
             local parts = {}
             if (result.new or 0) > 0 then table.insert(parts, "New: " .. result.new) end
             if (result.updated or 0) > 0 then table.insert(parts, "Updated: " .. result.updated) end
             if (result.removed or 0) > 0 then table.insert(parts, "Removed: " .. result.removed) end
-            if #parts == 0 then table.insert(parts, "Already up to date") end
-            self:notify("Success! " .. table.concat(parts, ", "))
+            if failed > 0 then
+                table.insert(parts, "Failed: " .. failed)
+                self:notify("Synced with errors. " .. table.concat(parts, ", ")
+                    .. "\nFailed highlights are retried on the next sync.")
+            else
+                if #parts == 0 then table.insert(parts, "Already up to date") end
+                self:notify("Success! " .. table.concat(parts, ", "))
+            end
         else
             self:updateProgressPopup(dialog_ref, {
                 mode = "single",
                 stage = "failed",
-                completed_books = 0,
-                total_books = 0,
-                current_book = doc.file and (doc.file:match("([^/]+)$") or doc.file) or "",
+                current_book = book_name,
                 failed_count = 1,
             })
             coroutine.yield()
-            self:notify("Failed: " .. result.msg)
+            self:notify("Failed: " .. tostring(result.msg))
         end
     end)
 end
 
--- Load document and annotations from file path
-local function loadBookFromPath(file_path)
-    local DocumentRegistry = require("document/documentregistry")
-    
-    if not file_path then
-        return nil, nil
-    end
-    
-    -- Check if file exists
-    local lfs = require("libs/libkoreader-lfs")
-    if not lfs.attributes(file_path) then
-        logger.warn("NotionSync: File does not exist: " .. tostring(file_path))
-        return nil, nil
-    end
-    
-    local doc = nil
-    local annotations = nil
-    
-    -- Try to open the document using DocumentRegistry (standard KOReader way)
-    pcall(function()
-        if DocumentRegistry and DocumentRegistry.openDocument then
-            doc = DocumentRegistry:openDocument(file_path)
-        elseif DocumentRegistry and DocumentRegistry.open then
-            doc = DocumentRegistry:open(file_path)
-        else
-            -- Fallback: try direct Document require
-            local Document = require("document/document")
-            if Document and Document.openDocument then
-                doc = Document.openDocument(file_path)
-            elseif Document and Document.new then
-                doc = Document:new{ file = file_path }
-            end
-        end
-        
-        -- Ensure document has file path set (needed for metadata extraction)
-        if doc and not doc.file then
-            doc.file = file_path
-        end
-        
-        -- Try to ensure document metadata is loaded
-        if doc and doc.loadDocument then
-            pcall(function() doc:loadDocument() end)
-        end
-    end)
-    
-    annotations = loadAnnotationsForPath(file_path)
-    
-    return doc, annotations
-end
-
--- Sync all books to Notion
+-- Sync all books from the reading history that have highlights.
 function NotionSync:onSyncAllBooksRequested()
     if not self.client or not self.config.database_id or self.config.database_id == "" then
         self:notify("Plugin not configured. Check settings.")
@@ -1150,94 +1201,93 @@ function NotionSync:onSyncAllBooksRequested()
         return
     end
 
-    -- Get all books and pre-filter to actual sync candidates.
+    -- Keep each book's annotations so its sidecar file is only read once.
     local books = {}
     for _, book_path in ipairs(self:getAllBooks()) do
         local annotations = loadAnnotationsForPath(book_path)
         if annotations and next(annotations) ~= nil then
-            table.insert(books, book_path)
+            books[#books + 1] = { path = book_path, annotations = annotations }
         end
     end
-    
+
     if #books == 0 then
         self:notify("No books found to sync")
         return
     end
 
     self:withManagedWifi("bulk", function(dialog_ref)
-        local total_success = 0
-        local total_new = 0
-        local total_updated = 0
-        local total_failed = 0
+        local count_synced, count_unchanged, count_failed_books = 0, 0, 0
+        local total_new, total_updated, total_failed = 0, 0, 0
 
-        for i, book_path in ipairs(books) do
-            local book_name = book_path:match("([^/]+)$") or book_path
-            self:updateProgressPopup(dialog_ref, {
-                mode = "bulk",
-                stage = "syncing_changes",
-                completed_books = i - 1,
-                total_books = #books,
-                current_book = book_name,
-                new_count = total_new,
-                updated_count = total_updated,
-                failed_count = total_failed,
-            })
-            coroutine.yield()
-
-            local doc, annotations = loadBookFromPath(book_path)
-
-            if doc and annotations and next(annotations) ~= nil then
-                local yield_func = function(progress)
-                    local info = {
-                        mode = "bulk",
-                        stage = "syncing_changes",
-                        completed_books = i - 1,
-                        total_books = #books,
-                        current_book = book_name,
-                        new_count = total_new,
-                        updated_count = total_updated,
-                        failed_count = total_failed,
-                    }
-                    if progress then
-                        info.progress_current = progress.current
-                        info.progress_total = progress.total
-                        info.new_count = total_new + (progress.new or 0)
-                        info.updated_count = total_updated + (progress.updated or 0)
-                        info.failed_count = total_failed + (progress.failed or 0)
-                    end
-                    self:updateProgressPopup(dialog_ref, info)
-                    coroutine.yield()
+        for i, book in ipairs(books) do
+            local book_name = bookName(book.path)
+            local function progressInfo(progress)
+                local info = {
+                    mode = "bulk",
+                    stage = "syncing_changes",
+                    completed_books = i - 1,
+                    total_books = #books,
+                    current_book = book_name,
+                    new_count = total_new,
+                    updated_count = total_updated,
+                    failed_count = total_failed,
+                }
+                if progress then
+                    info.progress_current = progress.current
+                    info.progress_total = progress.total
+                    info.new_count = total_new + (progress.new or 0)
+                    info.updated_count = total_updated + (progress.updated or 0)
+                    info.failed_count = total_failed + (progress.failed or 0)
                 end
-
-                local result = self:syncOneBook(doc, annotations, yield_func)
-
-                if result.success then
-                    total_success = total_success + 1
-                    total_new = total_new + (result.new or 0)
-                    total_updated = total_updated + (result.updated or 0)
-                else
-                    total_failed = total_failed + 1
-                    logger.warn("NotionSync: Failed to sync " .. book_name .. ": " .. tostring(result.msg))
-                end
-            else
-                logger.info("NotionSync: Skipping " .. book_name .. " (no annotations)")
+                return info
             end
 
+            self:updateProgressPopup(dialog_ref, progressInfo())
+            coroutine.yield()
+
+            local doc, opened = loadBookForSync(book.path)
+            local result
             if doc then
-                pcall(function()
-                    if doc.closeDocument then
-                        doc:closeDocument()
-                    elseif doc.close then
-                        doc:close()
-                    end
-                end)
+                local yield_func = function(progress)
+                    self:updateProgressPopup(dialog_ref, progressInfo(progress))
+                    coroutine.yield()
+                end
+                -- One broken book must not stop the rest of the sync.
+                local ok, res = pcall(self.syncOneBook, self, doc, book.annotations, yield_func,
+                    { skip_unchanged = true, from_saved_position = true })
+                result = ok and res or { success = false, msg = "Crash: " .. tostring(res) }
+            else
+                result = { success = false, msg = "Could not open book" }
+            end
+            if opened then
+                pcall(function() doc:close() end)
+            end
+
+            if result.success then
+                if result.unchanged then
+                    count_unchanged = count_unchanged + 1
+                else
+                    count_synced = count_synced + 1
+                end
+                total_new = total_new + (result.new or 0)
+                total_updated = total_updated + (result.updated or 0)
+                total_failed = total_failed + (result.failed or 0)
+            else
+                count_failed_books = count_failed_books + 1
+                logger.warn("NotionSync: Failed to sync " .. book_name .. ": " .. tostring(result.msg))
             end
         end
 
-        local summary = string.format("Sync complete!\nBooks: %d/%d\nNew: %d, Updated: %d",
-            total_success, #books, total_new, total_updated)
+        local lines = {
+            "Sync complete!",
+            string.format("Books: %d synced, %d already up to date", count_synced, count_unchanged),
+            string.format("New: %d, Updated: %d", total_new, total_updated),
+        }
         if total_failed > 0 then
-            summary = summary .. string.format("\nFailed: %d", total_failed)
+            lines[#lines + 1] = string.format("Failed highlights: %d (retried next sync)", total_failed)
+        end
+        if count_failed_books > 0 then
+            lines[#lines + 1] = string.format("Failed books: %d (see notion_debug.log)", count_failed_books)
         end
 
         self:updateProgressPopup(dialog_ref, {
@@ -1251,7 +1301,7 @@ function NotionSync:onSyncAllBooksRequested()
             failed_count = total_failed,
         })
         coroutine.yield()
-        self:notify(summary)
+        self:notify(table.concat(lines, "\n"))
     end)
 end
 

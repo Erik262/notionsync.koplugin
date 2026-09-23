@@ -37,8 +37,24 @@ local function serialize_value(value)
     local value_type = type(value)
     if value_type == "string" then
         return serialize_string(value)
-    elseif value_type == "number" or value_type == "boolean" then
+    elseif value_type == "boolean" then
         return tostring(value)
+    elseif value_type == "number" then
+        -- NaN and infinity have no Lua literal ("nan"/"-nan" would make the
+        -- whole file fail to load, losing every book's state).
+        if value ~= value or value == math.huge or value == -math.huge then
+            return "nil"
+        end
+        if value == math.floor(value) and math.abs(value) < 2^53 then
+            return string.format("%d", value)
+        end
+        -- tostring() keeps only 14 significant digits; make sure the value
+        -- reads back exactly.
+        local text = string.format("%.14g", value)
+        if tonumber(text) ~= value then
+            text = string.format("%.17g", value)
+        end
+        return text
     elseif value_type == "table" then
         local keys = {}
         for key in pairs(value) do
