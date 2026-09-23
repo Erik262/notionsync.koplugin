@@ -1,30 +1,14 @@
 local logger = require("custom_logger")
+local NotionClient = require("notion_client")
 
 local SyncManager = {}
 
-local MAX_TEXT_LENGTH = 2000
 local ANNOTATIONS_DB_TITLE = "Annotations"
-
-local ANNOTATIONS_SCHEMA = {
-    Text = { title = {} },
-    Page = { number = { format = "number" } },
-    Created = { date = {} },
-    Note = { rich_text = {} },
-    Chapter = { rich_text = {} },
-    HighlightID = { rich_text = {} },
-}
-
-local function sanitizeText(text)
-    if not text then return "" end
-    text = tostring(text)
-    if #text > MAX_TEXT_LENGTH then
-        text = text:sub(1, MAX_TEXT_LENGTH)
-    end
-    return text
-end
+local EPOCH = "1970-01-01 00:00:00"
+local FAR_FUTURE = "9999-12-31 23:59:59"
 
 local function toNotionDate(date_str)
-    if not date_str or date_str == "" then return nil end
+    if type(date_str) ~= "string" or date_str == "" then return nil end
     local iso = date_str:gsub(" ", "T"):sub(1, 19)
     if iso:match("^%d%d%d%d%-%d%d%-%d%d") then
         return iso
@@ -33,7 +17,7 @@ local function toNotionDate(date_str)
 end
 
 local function cleanDate(date_str)
-    if not date_str then return nil end
+    if type(date_str) ~= "string" or date_str == "" then return nil end
     local iso = date_str:gsub("T", " "):gsub("%s+", " ")
     if not iso:find(" ") then
         iso = iso .. " 00:00:00"
@@ -41,11 +25,21 @@ local function cleanDate(date_str)
     return iso:sub(1, 19)
 end
 
-local function buildRowProperties(h)
-    local full_text = sanitizeText(h.text)
+local function deepEqual(a, b)
+    if a == b then return true end
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for k, v in pairs(a) do
+        if not deepEqual(v, b[k]) then return false end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then return false end
+    end
+    return true
+end
 
+local function buildRowProperties(h)
     local props = {
-        Text = { title = {{ text = { content = full_text } }} },
+        Text = { title = NotionClient.richText(h.text) },
         Page = { number = tonumber(h.page) or 0 },
         HighlightID = { rich_text = {{ text = { content = h.id } }} },
     }
@@ -54,29 +48,117 @@ local function buildRowProperties(h)
     if created then
         props.Created = { date = { start = created } }
     end
-
     if h.note and h.note ~= "" then
-        props.Note = { rich_text = {{ text = { content = sanitizeText(h.note) } }} }
+        props.Note = { rich_text = NotionClient.richText(h.note) }
     end
-
     if h.chapter and h.chapter ~= "" then
-        props.Chapter = { rich_text = {{ text = { content = sanitizeText(h.chapter) } }} }
+        props.Chapter = { rich_text = NotionClient.richText(h.chapter) }
     end
 
     return props
 end
 
--- Check if a Notion page still exists (direct API call, no cache).
-local function pageExists(client, page_id)
-    local page, _ = client:request("GET", "/pages/" .. page_id)
-    return page ~= nil and not page.archived
+-- =========================================================
+-- METADATA
+-- =========================================================
+
+local function formatMetadataValue(val_type, value)
+    if value == nil or value == "" then return nil end
+    if val_type == "rich_text" then
+        return { rich_text = NotionClient.richText(tostring(value)) }
+    elseif val_type == "number" then
+        local n = tonumber(value)
+        if not n or n ~= n or n == math.huge or n == -math.huge then return nil end
+        return { number = n }
+    elseif val_type == "select" then
+        return { select = { name = tostring(value) } }
+    elseif val_type == "multi_select" then
+        local tags = {}
+        for part in tostring(value):gmatch("[^;]+") do
+            local clean = part:match("^%s*(.-)%s*$"):gsub(",", "")  -- Notion forbids commas
+            if clean ~= "" then
+                tags[#tags + 1] = { name = clean }
+            end
+        end
+        if #tags == 0 then return nil end
+        return { multi_select = tags }
+    elseif val_type == "date" then
+        local d = tostring(value):sub(1, 10)
+        if d:match("^%d%d%d%d%-%d%d%-%d%d$") then
+            return { date = { start = d } }
+        end
+    elseif val_type == "url" then
+        return { url = tostring(value) }
+    end
+    -- "title" is deliberately not mapped: it would overwrite the book's name.
+    return nil
 end
 
--- Check if a Notion database still exists (direct API call, no cache).
-local function databaseExists(client, db_id)
+-- Build the book page's metadata properties for whichever of the optional
+-- columns exist in the user's books database (matched case-insensitively).
+local function buildMetadataProps(client, payload)
+    local enabled = true
+    if client.config and client.config.metadata_sync ~= nil then
+        enabled = client.config.metadata_sync and true or false
+    end
+    if not enabled then return {} end
+
+    local schema, schema_err = client:getDatabase(client.database_id)
+    if not (schema and schema.properties) then
+        logger.warn("Could not fetch parent DB schema: " .. tostring(schema_err))
+        return {}
+    end
+
+    local by_lower = {}
+    for name, prop in pairs(schema.properties) do
+        by_lower[name:lower()] = { name = name, type = prop.type }
+    end
+
+    local pages = tonumber(payload.pages)
+    local mappings = {
+        { targets = {"authors", "author"}, value = payload.author },
+        { targets = {"isbn"}, value = payload.isbn },
+        { targets = {"progress"}, value = payload.progress },
+        { targets = {"language"}, value = payload.language },
+        { targets = {"pages"}, value = (pages and pages > 0) and pages or nil },
+        { targets = {"start reading"}, value = payload.start_date },
+    }
+
+    local props = {}
+    for _, m in ipairs(mappings) do
+        if m.value ~= nil then
+            for _, target in ipairs(m.targets) do
+                local column = by_lower[target]
+                if column then
+                    props[column.name] = formatMetadataValue(column.type, m.value)
+                    break
+                end
+            end
+        end
+    end
+    return props
+end
+
+-- =========================================================
+-- RESOLVING THE BOOK PAGE AND ITS ANNOTATIONS DATABASE
+-- =========================================================
+
+-- Each check returns true if the object exists, false if it is gone (deleted
+-- or in Notion's trash), or nil, err if that could not be determined — in which
+-- case the caller must stop rather than risk creating a duplicate.
+local function checkPage(client, page_id)
+    local page, err, info = client:getPage(page_id)
+    if page then return not page.archived end
+    if info and info.status == 404 then return false end
+    return nil, err
+end
+
+local function checkDatabase(client, db_id)
     client:clearDatabaseCache(db_id)
-    local db, _ = client:getDatabase(db_id)
-    return db ~= nil and not db.archived
+    local db, err, info = client:getDatabase(db_id)
+    if db then return not db.archived end
+    if info and info.status == 404 then return false end
+    return nil, err
 end
 
 local function findAnnotationsDbInChildren(client, page_id)
@@ -94,33 +176,33 @@ local function findAnnotationsDbInChildren(client, page_id)
     return nil
 end
 
--- Resolve the per-book annotations database.
--- Returns db_id, is_new_db
+-- Returns db_id, is_new_db — or nil, err.
 local function resolveAnnotationsDb(client, page_id, cached_db_id, yield_func)
-    -- 1. Try the cached ID
     if cached_db_id and cached_db_id ~= "" then
         logger.info("Checking cached annotations DB: " .. cached_db_id)
-        if databaseExists(client, cached_db_id) then
-            return cached_db_id, false
-        end
+        local exists, err = checkDatabase(client, cached_db_id)
+        if exists then return cached_db_id, false end
+        if exists == nil then return nil, err end
         logger.warn("Cached annotations DB is gone")
     end
 
-    -- 2. Scan page children
     logger.info("Scanning page children for annotations DB...")
     if yield_func then yield_func() end
     local db_id, scan_err = findAnnotationsDbInChildren(client, page_id)
     if db_id then return db_id, false end
     if scan_err then
-        logger.warn("Child scan error: " .. tostring(scan_err))
+        -- Don't create a table we can't prove is missing: it could end up
+        -- next to the existing one.
+        return nil, scan_err
     end
 
-    -- 3. Create new
     logger.info("Creating new annotations database on page " .. page_id)
     if yield_func then yield_func() end
-    local new_db, create_err = client:createInlineDatabase(
-        page_id, ANNOTATIONS_DB_TITLE, ANNOTATIONS_SCHEMA
-    )
+    local new_db, create_err, info = client:createInlineDatabase(page_id, ANNOTATIONS_DB_TITLE)
+    if not new_db and info and info.ambiguous then
+        local found = findAnnotationsDbInChildren(client, page_id)
+        if found then return found, true end
+    end
     if not new_db then
         logger.err("Failed to create annotations DB: " .. tostring(create_err))
         return nil, create_err
@@ -133,19 +215,17 @@ local function resolveAnnotationsDb(client, page_id, cached_db_id, yield_func)
     return new_db.id, true
 end
 
--- Resolve the book page: verify cached -> search -> create.
+-- Returns page_id, was_created — or nil, err.
 local function resolveBookPage(client, title, cached_page_id, extra_props, yield_func)
-    -- 1. Try cached page_id
     if cached_page_id and cached_page_id ~= "" then
         logger.info("Checking cached page: " .. cached_page_id)
-        if pageExists(client, cached_page_id) then
-            return cached_page_id, false
-        end
+        local exists, err = checkPage(client, cached_page_id)
+        if exists then return cached_page_id, false end
+        if exists == nil then return nil, err end
         logger.warn("Cached page is gone, searching by title")
         client:clearPageCache(title)
     end
 
-    -- 2. Search by title
     if yield_func then yield_func() end
     local page, search_err = client:findPage(title)
     if page then
@@ -157,10 +237,14 @@ local function resolveBookPage(client, title, cached_page_id, extra_props, yield
         return nil, search_err
     end
 
-    -- 3. Create new page
     logger.info("Creating new page: " .. title)
     if yield_func then yield_func() end
-    local new_page, create_err = client:createPage(title, extra_props)
+    local new_page, create_err, info = client:createPage(title, extra_props)
+    if not new_page and info and info.ambiguous then
+        client:clearPageCache(title)
+        local found = client:findPage(title)
+        if found then return found.id, true end
+    end
     if not new_page then
         logger.err("Failed to create page: " .. tostring(create_err))
         return nil, create_err
@@ -169,20 +253,23 @@ local function resolveBookPage(client, title, cached_page_id, extra_props, yield
     return new_page.id, true
 end
 
--- Extract HighlightID from a Notion row
+-- =========================================================
+-- ROWS
+-- =========================================================
+
 local function extractHighlightId(row)
     local prop = row.properties and row.properties.HighlightID
     if not prop or not prop.rich_text or #prop.rich_text == 0 then return nil end
     return prop.rich_text[1].plain_text
 end
 
--- Rebuild known_highlight_ids by scanning remote rows (recovery path).
+-- Rebuild the highlight -> row mapping from the rows already in Notion.
+-- Returns the mapping, or nil, err if the rows could not be read.
 local function rebuildStateFromRemote(client, ann_db_id, yield_func)
     logger.info("Rebuilding sync state from remote rows...")
     local rows, err = client:queryDatabaseRows(ann_db_id)
     if not rows then
-        logger.warn("Could not query rows for recovery: " .. tostring(err))
-        return {}
+        return nil, err
     end
     local recovered = {}
     for _, row in ipairs(rows) do
@@ -196,162 +283,135 @@ local function rebuildStateFromRemote(client, ann_db_id, yield_func)
     return recovered
 end
 
--- yield_func signature: yield_func(progress_info)
--- progress_info = { current = N, total = N, new = N, updated = N, failed = N } or nil
-function SyncManager.sync(client, payload, notify_func, yield_func, book_state)
+-- Create the row for highlight h. If the request may have been applied even
+-- though no response came back, look for the row before trying again, so a
+-- flaky connection doesn't leave duplicate rows behind.
+local function createRowDeduped(client, ann_db_id, h, props)
+    local row, err, info = client:createRow(ann_db_id, props)
+    if row and row.id then return row.id end
+    if not (info and info.ambiguous) then return nil, err end
+
+    local rows = client:queryDatabaseRows(ann_db_id, {
+        filter = { property = "HighlightID", rich_text = { equals = h.id } },
+    })
+    if not rows then
+        return nil, err  -- can't tell; the next sync will try again
+    end
+    if rows[1] and rows[1].id then
+        logger.info("Row for highlight " .. h.id .. " had been created; reusing it")
+        return rows[1].id
+    end
+
+    row, err = client:createRow(ann_db_id, props)
+    if row and row.id then return row.id end
+    return nil, err
+end
+
+-- True if anything about this book needs sending to Notion, judged from local
+-- state alone.
+local function hasLocalChanges(highlights, known, pending, last_sync_clean)
+    local current = {}
+    for _, h in ipairs(highlights) do
+        current[h.id] = true
+        if type(known[h.id]) ~= "string" or pending[h.id] then return true end
+        local d = cleanDate(h.updated_at)
+        if d and d > last_sync_clean then return true end
+    end
+    for hid in pairs(known) do
+        if not current[hid] then return true end
+    end
+    return false
+end
+
+-- =========================================================
+-- SYNC
+-- =========================================================
+
+-- yield_func(progress_info) is called between steps; progress_info is
+--   { current, total, new, updated, failed } or nil.
+-- opts.skip_unchanged: return early, without contacting Notion beyond the
+--   (cached) schema lookup, when nothing about the book changed locally.
+--   Used by Sync All; single-book sync always verifies the remote side.
+function SyncManager.sync(client, payload, notify_func, yield_func, book_state, opts)
     book_state = book_state or {}
+    opts = opts or {}
     local title = payload.title
     logger.info("=== SYNC START: " .. title .. " ===")
     if yield_func then yield_func() end
 
-    -- == 1. Build metadata properties ==
-    local metadata_sync = true
-    if client.config and client.config.metadata_sync ~= nil then
-        metadata_sync = client.config.metadata_sync and true or false
+    local old_known = type(book_state.known_highlight_ids) == "table" and book_state.known_highlight_ids or {}
+    local has_state = next(old_known) ~= nil
+    local pending = type(book_state.pending_update_ids) == "table" and book_state.pending_update_ids or {}
+
+    -- == 1. Metadata ==
+    local extra_props = buildMetadataProps(client, payload)
+
+    if opts.skip_unchanged and has_state
+            and book_state.page_id and book_state.annotations_db_id
+            and not hasLocalChanges(payload.highlights, old_known, pending,
+                cleanDate(book_state.last_successful_sync) or EPOCH)
+            and deepEqual(extra_props, book_state.last_metadata or {}) then
+        logger.info("=== SYNC SKIPPED (no local changes): " .. title .. " ===")
+        return { success = true, unchanged = true, new = 0, updated = 0, removed = 0, failed = 0,
+                 next_state = book_state }
     end
 
-    local valid_props = {}
-    if metadata_sync then
-        local db_schema, db_err = client:getDatabase(client.database_id)
-        if db_schema and db_schema.properties then
-            valid_props = db_schema.properties
-        else
-            logger.warn("Could not fetch parent DB schema: " .. tostring(db_err))
-        end
-    end
-
-    local function getRealPropName(target)
-        for k, _ in pairs(valid_props) do
-            if k:lower() == target:lower() then return k end
-        end
-        return nil
-    end
-
-    local function formatValue(key, val_type, value)
-        if not value or value == "" then return nil end
-        if val_type == "rich_text" or val_type == "title" then
-            return { rich_text = {{ text = { content = tostring(value) } }} }
-        elseif val_type == "number" then
-            return { number = tonumber(value) }
-        elseif val_type == "select" then
-            return { select = { name = tostring(value) } }
-        elseif val_type == "multi_select" then
-            local tags = {}
-            local val_str = tostring(value)
-            if val_str:find(";") then
-                for part in string.gmatch(val_str, "([^;]+)") do
-                    local clean = part:match("^%s*(.-)%s*$")
-                    if clean and clean ~= "" then
-                        clean = clean:gsub(",", "")  -- Notion multi_select forbids commas
-                        table.insert(tags, { name = clean })
-                    end
-                end
-            else
-                val_str = val_str:gsub(",", "")  -- Notion multi_select forbids commas
-                table.insert(tags, { name = val_str })
-            end
-            return { multi_select = tags }
-        elseif val_type == "date" then
-            local d = tostring(value):sub(1, 10)
-            if d:match("^%d%d%d%d%-%d%d%-%d%d$") then
-                return { date = { start = d } }
-            end
-            return nil
-        elseif val_type == "url" then
-            return { url = tostring(value) }
-        end
-        return nil
-    end
-
-    local extra_props = {}
-    if metadata_sync then
-        local mappings = {
-            { targets = {"Authors", "Author"}, value = payload.author },
-            { targets = {"ISBN"}, value = payload.isbn },
-            { targets = {"Progress"}, value = payload.progress },
-            { targets = {"Language"}, value = payload.language },
-            { targets = {"Pages"}, value = payload.pages and payload.pages > 0 and payload.pages or nil },
-            { targets = {"Start Reading"}, value = payload.start_date },
-        }
-        for _, m in ipairs(mappings) do
-            if m.value then
-                for _, target in ipairs(m.targets) do
-                    local real = getRealPropName(target)
-                    if real and valid_props[real] then
-                        extra_props[real] = formatValue(real, valid_props[real].type, m.value)
-                        break
-                    end
-                end
-            end
-        end
-    end
-
-    -- == 2. Resolve book page ==
-    local page_id, page_err = resolveBookPage(
+    -- == 2. Book page ==
+    local page_id, created_or_err = resolveBookPage(
         client, title, book_state.page_id, extra_props, yield_func
     )
     if not page_id then
-        return { success = false, msg = "Page: " .. tostring(page_err) }
+        return { success = false, msg = "Page: " .. tostring(created_or_err) }
     end
 
-    -- Update metadata on existing pages (only if props actually changed)
-    if page_id == book_state.page_id and next(extra_props) ~= nil then
-        local old_meta = book_state.last_metadata or {}
-        local meta_changed = false
-        for k, _ in pairs(extra_props) do
-            if old_meta[k] == nil then meta_changed = true; break end
-        end
-        -- Simple change detection: compare serialized metadata
-        if not meta_changed then
-            local json = require("json")
-            local ok1, s1 = pcall(json.encode, extra_props)
-            local ok2, s2 = pcall(json.encode, old_meta)
-            if not ok1 or not ok2 or s1 ~= s2 then meta_changed = true end
-        end
-        if meta_changed then
-            logger.info("Metadata changed, updating book page")
-            client:updatePageProperties(page_id, extra_props)
+    local last_metadata = book_state.last_metadata
+    if created_or_err == true then
+        last_metadata = extra_props  -- the page was created with them
+    elseif next(extra_props) ~= nil
+            and (page_id ~= book_state.page_id or not deepEqual(extra_props, last_metadata or {})) then
+        logger.info("Metadata changed, updating book page")
+        local ok_meta, meta_err = client:updatePageProperties(page_id, extra_props)
+        if ok_meta then
+            last_metadata = extra_props
+        else
+            logger.warn("Updating book metadata failed (retried next sync): " .. tostring(meta_err))
         end
     end
     if yield_func then yield_func() end
 
-    -- == 3. Resolve annotations database ==
+    -- == 3. Annotations database ==
     local ann_db_id, is_new_or_err = resolveAnnotationsDb(
         client, page_id, book_state.annotations_db_id, yield_func
     )
     if not ann_db_id then
         return { success = false, msg = "Annotations DB: " .. tostring(is_new_or_err) }
     end
-
-    local is_fresh_db = (is_new_or_err == true)
-        or (book_state.annotations_db_id ~= nil and ann_db_id ~= book_state.annotations_db_id)
+    local is_new_db = (is_new_or_err == true)
+    local db_changed = book_state.annotations_db_id ~= nil and book_state.annotations_db_id ~= ""
+        and ann_db_id ~= book_state.annotations_db_id
     if yield_func then yield_func() end
 
-    -- == 4. Determine sync mode ==
-    -- known_highlight_ids from sync_state: { highlight_id = row_id, ... }
-    local known = book_state.known_highlight_ids or {}
-    local has_state = (next(known) ~= nil)
-
-    if is_fresh_db then
-        -- Brand new DB, nothing to recover
-        logger.info("Fresh DB — full sync")
-        known = {}
-    elseif not has_state then
-        -- Existing DB but lost state: recover mapping via HighlightID column
-        known = rebuildStateFromRemote(client, ann_db_id, yield_func)
-        logger.info("Recovered " .. (next(known) and "some" or "no") .. " row mappings from remote")
-    end
-
+    -- == 4. Which rows exist already ==
+    local known = {}
     local last_sync_clean
-    if is_fresh_db then
-        -- New DB: everything needs creating
-        last_sync_clean = "1970-01-01 00:00:00"
-    elseif not has_state and next(known) ~= nil then
-        -- Recovered from remote: rows already exist with correct content, skip updates
-        -- Use far-future date so no existing row triggers an update
-        last_sync_clean = "9999-12-31 23:59:59"
+    if is_new_db then
+        logger.info("Fresh DB — full sync")
+        last_sync_clean = EPOCH
+        pending = {}
+    elseif db_changed or not has_state then
+        -- Existing table we have no (valid) mapping for: read it, so rows that
+        -- are already there aren't created a second time.
+        local recovered, rec_err = rebuildStateFromRemote(client, ann_db_id, yield_func)
+        if not recovered then
+            return { success = false, msg = "Could not read existing rows: " .. tostring(rec_err) }
+        end
+        known = recovered
+        -- Rows found remotely already hold their content; only create missing ones.
+        last_sync_clean = FAR_FUTURE
+        pending = {}
     else
-        last_sync_clean = cleanDate(book_state.last_successful_sync) or "1970-01-01 00:00:00"
+        for hid, row_id in pairs(old_known) do known[hid] = row_id end
+        last_sync_clean = cleanDate(book_state.last_successful_sync) or EPOCH
     end
 
     -- == 5. Sort highlights by page, then created ==
@@ -362,19 +422,16 @@ function SyncManager.sync(client, payload, notify_func, yield_func, book_state)
         return (a.created_at or "") < (b.created_at or "")
     end)
 
-    -- Build set of current local highlight IDs
     local current_ids = {}
     for _, h in ipairs(payload.highlights) do
         current_ids[h.id] = true
     end
 
-    -- == 6. Upsert (using sync_state mapping, no remote scan needed) ==
-    -- Track the latest updated_at across all highlights for next sync's cursor
-    local max_updated_at = "1970-01-01 00:00:00"
+    -- == 6. Upsert ==
+    local max_updated_at = EPOCH
     local total_highlights = #payload.highlights
-    local count_new = 0
-    local count_updated = 0
-    local count_failed = 0
+    local count_new, count_updated, count_failed = 0, 0, 0
+    local next_pending = {}
 
     for i, h in ipairs(payload.highlights) do
         local h_date = cleanDate(h.updated_at)
@@ -382,41 +439,37 @@ function SyncManager.sync(client, payload, notify_func, yield_func, book_state)
             max_updated_at = h_date
         end
 
-        local existing_row_id = known[h.id]
-
-        if existing_row_id and type(existing_row_id) == "string" then
-            -- Row exists in our mapping — update only if changed since last sync
-            if h_date and h_date > last_sync_clean then
+        local row_id = known[h.id]
+        if type(row_id) == "string" then
+            if (h_date and h_date > last_sync_clean) or pending[h.id] then
                 local props = buildRowProperties(h)
-                local _, upd_err = client:updatePageProperties(existing_row_id, props)
-                if upd_err then
-                    -- Row might have been deleted in Notion — recreate
-                    if tostring(upd_err):find("404") then
-                        logger.warn("Row " .. i .. " was deleted in Notion, recreating")
-                        local new_row, row_err = client:createRow(ann_db_id, props)
-                        if new_row and new_row.id then
-                            known[h.id] = new_row.id
-                            count_new = count_new + 1
-                        else
-                            logger.err("Recreate row " .. i .. " failed: " .. tostring(row_err))
-                            count_failed = count_failed + 1
-                        end
+                local ok_upd, upd_err, upd_info = client:updatePageProperties(row_id, props)
+                if ok_upd then
+                    count_updated = count_updated + 1
+                elseif NotionClient.isGoneError(upd_err, upd_info) then
+                    logger.warn("Row " .. i .. " was deleted in Notion, recreating")
+                    local new_id, row_err = createRowDeduped(client, ann_db_id, h, props)
+                    if new_id then
+                        known[h.id] = new_id
+                        count_new = count_new + 1
                     else
-                        logger.err("Update row " .. i .. " failed: " .. tostring(upd_err))
+                        logger.err("Recreate row " .. i .. " failed: " .. tostring(row_err))
+                        known[h.id] = nil  -- created from scratch next sync
                         count_failed = count_failed + 1
                     end
                 else
-                    count_updated = count_updated + 1
+                    logger.err("Update row " .. i .. " failed (retried next sync): " .. tostring(upd_err))
+                    next_pending[h.id] = true
+                    count_failed = count_failed + 1
                 end
             end
         else
-            -- New highlight — create row
-            local props = buildRowProperties(h)
-            local new_row, row_err = client:createRow(ann_db_id, props)
-            if new_row and new_row.id then
-                known[h.id] = new_row.id
+            local new_id, row_err = createRowDeduped(client, ann_db_id, h, buildRowProperties(h))
+            if new_id then
+                known[h.id] = new_id
                 count_new = count_new + 1
             else
+                -- Not in the mapping, so the next sync creates it again.
                 logger.err("Create row " .. i .. " failed: " .. tostring(row_err))
                 count_failed = count_failed + 1
             end
@@ -433,33 +486,26 @@ function SyncManager.sync(client, payload, notify_func, yield_func, book_state)
         end
     end
 
-    -- == 7. Remove orphaned rows (highlights deleted locally) ==
+    -- == 7. Archive rows whose highlights were deleted locally ==
     local count_removed = 0
+    local next_known = {}
     for hid, row_id in pairs(known) do
-        if not current_ids[hid] and type(row_id) == "string" then
-            local _, archive_err = client:archivePage(row_id)
-            if archive_err then
-                logger.warn("Remove orphan failed: " .. tostring(archive_err))
-            else
+        if current_ids[hid] then
+            next_known[hid] = row_id
+        elseif type(row_id) == "string" then
+            local ok_arch, archive_err, archive_info = client:archivePage(row_id)
+            if ok_arch then
                 count_removed = count_removed + 1
+            elseif not NotionClient.isGoneError(archive_err, archive_info) then
+                logger.warn("Remove orphan failed (retried next sync): " .. tostring(archive_err))
+                next_known[hid] = row_id
             end
-            known[hid] = nil
             if yield_func then yield_func() end
         end
     end
 
     if count_removed > 0 then
         logger.info("Removed " .. count_removed .. " orphaned rows")
-    end
-
-    -- == 8. Record sync timestamp (stored locally in sync_state, not in Notion) ==
-
-    -- Build clean known_highlight_ids (only current highlights)
-    local clean_ids = {}
-    for _, h in ipairs(payload.highlights) do
-        if known[h.id] then
-            clean_ids[h.id] = known[h.id]
-        end
     end
 
     logger.info(string.format(
@@ -472,12 +518,14 @@ function SyncManager.sync(client, payload, notify_func, yield_func, book_state)
         new = count_new,
         updated = count_updated,
         removed = count_removed,
+        failed = count_failed,
         next_state = {
             page_id = page_id,
             annotations_db_id = ann_db_id,
             last_successful_sync = max_updated_at,
-            known_highlight_ids = clean_ids,
-            last_metadata = extra_props,
+            known_highlight_ids = next_known,
+            pending_update_ids = next(next_pending) and next_pending or nil,
+            last_metadata = last_metadata,
         }
     }
 end
