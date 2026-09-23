@@ -80,7 +80,7 @@ end
 
 -- Installed plugin version. MUST be bumped to match each GitHub release tag,
 -- otherwise the in-app updater cannot tell when a newer release is available.
-local PLUGIN_VERSION = "1.1.1"
+local PLUGIN_VERSION = "1.2.0"
 
 local NotionSync = WidgetContainer:new{
     name = "NotionSync",
@@ -664,18 +664,55 @@ function NotionSync:promptUpdate(latest, enabled_by_us)
         ok_callback = function()
             self:performUpdate(latest, enabled_by_us)
         end,
-        cancel_text = "Skip",
+        -- Tapping outside the dialog also ends up here, so this must not skip
+        -- the version.
+        cancel_text = "Later",
         cancel_callback = function()
-            self.config.skipped_version = latest.tag
-            self:saveConfig()
             self:disableWifiIfEnabled(enabled_by_us)
-            self:notify("Skipped " .. tostring(latest.tag))
         end,
+        other_buttons = {{
+            {
+                text = "Skip this version",
+                callback = function()
+                    self.config.skipped_version = latest.tag
+                    self:saveConfig()
+                    self:disableWifiIfEnabled(enabled_by_us)
+                    self:notify("Skipped " .. tostring(latest.tag) .. ". You won't be reminded about it again.")
+                end,
+            },
+        }},
     })
 end
 
--- Download every file in the release into memory, then (only if all succeed)
--- overwrite the plugin's files. Keeps the plugin intact if a download fails.
+-- Check a downloaded file before it is installed.
+local function verifyDownload(name, data, expected_sha)
+    if expected_sha then
+        local actual = UpdateManager.gitBlobSha(data)
+        if actual and actual ~= expected_sha:lower() then
+            return nil, name .. " was corrupted in transit"
+        end
+    end
+    if name:match("%.lua$") then
+        local chunk, err = (loadstring or load)(data, "=" .. name)
+        if not chunk then
+            return nil, name .. " does not compile: " .. tostring(err)
+        end
+    end
+    return true
+end
+
+local function writeFile(path, data)
+    local f, err = io.open(path, "wb")
+    if not f then return nil, err end
+    local ok, write_err = f:write(data)
+    if ok then ok, write_err = f:flush() end
+    f:close()
+    if not ok then return nil, write_err end
+    return true
+end
+
+-- Download the release, verify every file, then install it. Nothing in the
+-- plugin folder changes unless every file downloaded, verified and was staged.
 function NotionSync:performUpdate(latest, enabled_by_us)
     local popup = { nil }
     local function show(text)
@@ -686,6 +723,18 @@ function NotionSync:performUpdate(latest, enabled_by_us)
     local function closePopup()
         if popup[1] then UIManager:close(popup[1]); popup[1] = nil end
     end
+    local function releaseWifi()
+        if enabled_by_us then
+            self:disableWifiIfEnabled(true)
+            enabled_by_us = false
+        end
+    end
+    local function fail(msg)
+        closePopup()
+        releaseWifi()
+        logger.err("NotionSync update failed: " .. tostring(msg))
+        self:notify("Update failed: " .. tostring(msg))
+    end
 
     local co = coroutine.create(function()
         show("Preparing update...")
@@ -693,51 +742,69 @@ function NotionSync:performUpdate(latest, enabled_by_us)
 
         local files, err = UpdateManager.listReleaseFiles(latest.tag)
         if not files then
-            closePopup()
-            self:disableWifiIfEnabled(enabled_by_us)
-            self:notify("Update failed: " .. tostring(err))
-            return
+            return fail(err)
         end
 
-        local contents = {}
+        local contents, has = {}, {}
         for i, f in ipairs(files) do
+            if f.name:find("[/\\]") or f.name:find("..", 1, true) then
+                return fail("unexpected file name in release: " .. f.name)
+            end
             show("Downloading " .. tostring(latest.tag) .. "\n"
                 .. i .. " / " .. #files .. "  (" .. f.name .. ")")
             coroutine.yield()
             local data, derr = UpdateManager.fetchFile(f.url)
             if not data then
-                closePopup()
-                self:disableWifiIfEnabled(enabled_by_us)
-                self:notify("Download failed (" .. f.name .. "): " .. tostring(derr))
-                return
+                return fail("could not download " .. f.name .. ": " .. tostring(derr))
             end
-            contents[f.name] = data
+            local ok, verr = verifyDownload(f.name, data, f.sha)
+            if not ok then
+                return fail(verr)
+            end
+            contents[#contents + 1] = { name = f.name, data = data }
+            has[f.name] = data
         end
+        releaseWifi()  -- everything is in memory now
 
-        -- Wi-Fi no longer needed once everything is in memory.
-        self:disableWifiIfEnabled(enabled_by_us)
+        if not (has["main.lua"] and has["_meta.lua"]) then
+            return fail(tostring(latest.tag) .. " does not look like a NotionSync release")
+        end
+        -- A release whose main.lua wasn't bumped would be offered again after
+        -- installing it, forever.
+        local declared = UpdateManager.declaredVersion(has["main.lua"])
+        if not declared or not UpdateManager.isNewer(declared, self.version) then
+            return fail(tostring(latest.tag) .. " contains version " .. tostring(declared)
+                .. ", which is not newer than " .. tostring(self.version))
+        end
 
         show("Installing update...")
         coroutine.yield()
 
-        local write_failed
-        for name, data in pairs(contents) do
-            local fh = io.open(joinPath(self.plugin_dir, name), "wb")
-            if not fh then
-                write_failed = name
-                break
+        -- Stage all files first, so a failed write (e.g. full storage) can't
+        -- leave a mix of old and new files behind.
+        for i, file in ipairs(contents) do
+            file.path = joinPath(self.plugin_dir, file.name)
+            file.staged = file.path .. ".new"
+            local ok, werr = writeFile(file.staged, file.data)
+            if not ok then
+                for j = 1, i do os.remove(contents[j].staged) end
+                return fail("could not write " .. file.name .. ": " .. tostring(werr))
             end
-            fh:write(data)
-            fh:close()
+        end
+        -- Swap them in, main.lua last.
+        table.sort(contents, function(a, b)
+            return (a.name == "main.lua" and 1 or 0) < (b.name == "main.lua" and 1 or 0)
+        end)
+        for _, file in ipairs(contents) do
+            local ok, rerr = os.rename(file.staged, file.path)
+            if not ok then
+                for _, other in ipairs(contents) do os.remove(other.staged) end
+                return fail("could not replace " .. file.name .. " (" .. tostring(rerr)
+                    .. "). Please reinstall the plugin manually.")
+            end
         end
 
         closePopup()
-
-        if write_failed then
-            self:notify("Install error writing " .. write_failed .. " — update incomplete")
-            return
-        end
-
         self.config.skipped_version = ""
         self:saveConfig()
 
@@ -752,10 +819,7 @@ function NotionSync:performUpdate(latest, enabled_by_us)
         if coroutine.status(co) == "suspended" then
             local ok, res = coroutine.resume(co)
             if not ok then
-                closePopup()
-                self:disableWifiIfEnabled(enabled_by_us)
-                logger.err("NotionSync update crash: " .. tostring(res))
-                self:notify("Update crash: " .. tostring(res))
+                fail("crash: " .. tostring(res))
             else
                 UIManager:nextTick(pump)
             end

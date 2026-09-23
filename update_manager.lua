@@ -12,6 +12,13 @@ local socket = require("socket")
 local json = require("json")
 local logger = require("custom_logger")
 
+-- Real timeouts (LuaSec ignores per-request ones; see notion_client.lua).
+-- Without them the silent startup check could freeze KOReader for a minute.
+local has_socketutil, socketutil = pcall(require, "socketutil")
+if not has_socketutil then socketutil = nil end
+local has_sha2, sha2 = pcall(require, "ffi/sha2")
+if not has_sha2 then sha2 = nil end
+
 local UpdateManager = {
     owner = "Erik262",
     repo = "notionsync.koplugin",
@@ -20,8 +27,8 @@ local UpdateManager = {
     max_redirects = 5,
 }
 
--- Perform a single HTTPS GET, collecting the body into a string.
--- Returns body (string), http_code (number) on success, or nil, err.
+-- Perform a single HTTPS GET (following redirects), collecting the body.
+-- Returns body on success, or nil, err, http_status (nil for network errors).
 local function http_get_once(url, accept_json)
     local headers = { ["User-Agent"] = UpdateManager.user_agent }
     if accept_json then
@@ -31,15 +38,22 @@ local function http_get_once(url, accept_json)
     local current = url
     for _ = 1, UpdateManager.max_redirects do
         local chunks = {}
-        local res, code, rheaders = https.request({
+        if socketutil then
+            socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
+        end
+        local ok, res, code, rheaders = pcall(https.request, {
             url = current,
             method = "GET",
             headers = headers,
-            sink = ltn12.sink.table(chunks),
+            sink = socketutil and socketutil.table_sink(chunks) or ltn12.sink.table(chunks),
             -- Match notion_client.lua's TLS settings (works on Kobo).
             options = { "all", "no_sslv2", "no_sslv3" },
         })
+        if socketutil then socketutil:reset_timeout() end
 
+        if not ok then
+            return nil, "request failed: " .. tostring(res)
+        end
         if not res then
             return nil, "request failed: " .. tostring(code)
         end
@@ -51,10 +65,13 @@ local function http_get_once(url, accept_json)
             end
             current = loc
         elseif code == 200 then
-            return table.concat(chunks), 200
+            return table.concat(chunks)
         else
             local body = table.concat(chunks)
-            return nil, "HTTP " .. tostring(code) .. (body ~= "" and (": " .. body:sub(1, 160)) or "")
+            if code == 403 and body:lower():find("rate limit", 1, true) then
+                return nil, "GitHub's rate limit was reached; try again in an hour", code
+            end
+            return nil, "HTTP " .. tostring(code) .. (body ~= "" and (": " .. body:sub(1, 160)) or ""), code
         end
     end
 
@@ -68,11 +85,15 @@ function UpdateManager.get(url, accept_json, max_attempts)
     max_attempts = max_attempts or UpdateManager.max_retries
     local last_err
     for attempt = 1, max_attempts do
-        local body, err = http_get_once(url, accept_json)
+        local body, err, status = http_get_once(url, accept_json)
         if body then
-            return body, err
+            return body
         end
         last_err = err
+        -- A 4xx answer (not found, rate limited) won't change on retry.
+        if status and status >= 400 and status < 500 then
+            break
+        end
         logger.warn("NotionSync update: GET failed (attempt " .. attempt .. "): " .. tostring(err))
         if attempt < max_attempts then
             socket.sleep(2)
@@ -195,7 +216,7 @@ function UpdateManager.listReleaseFiles(ref)
     for _, item in ipairs(data) do
         if type(item) == "table" and item.type == "file"
                 and item.name and item.download_url then
-            files[#files + 1] = { name = item.name, url = item.download_url }
+            files[#files + 1] = { name = item.name, url = item.download_url, sha = item.sha }
         end
     end
 
@@ -208,6 +229,20 @@ end
 -- Download a single file's raw contents. Returns content (string) or nil, err.
 function UpdateManager.fetchFile(url)
     return UpdateManager.get(url, false)
+end
+
+-- Git's ID for a file's contents: SHA-1 of "blob <size>\0<content>". The
+-- contents API reports it for every file, so each download can be checked for
+-- truncation or corruption before it is installed. Returns nil if SHA-1 is not
+-- available on this KOReader build.
+function UpdateManager.gitBlobSha(content)
+    if not (sha2 and sha2.sha1) then return nil end
+    return tostring(sha2.sha1("blob " .. #content .. "\0" .. content)):lower()
+end
+
+-- The PLUGIN_VERSION a downloaded main.lua declares, or nil.
+function UpdateManager.declaredVersion(main_lua)
+    return ("\n" .. main_lua):match('[\r\n]local PLUGIN_VERSION%s*=%s*"([^"]+)"')
 end
 
 return UpdateManager

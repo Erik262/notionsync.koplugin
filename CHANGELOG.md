@@ -5,6 +5,63 @@ All notable changes to NotionSync are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-09-23
+
+A reliability and performance release: no functional changes to how highlights
+appear in Notion, but syncing on a flaky connection is now safe, Sync All is
+much faster, and several crashes are fixed.
+
+### Fixed
+- **Duplicate rows, pages and tables on unstable Wi-Fi.** A create whose
+  response was lost is no longer retried blindly; the plugin checks Notion
+  first. A sync also stops instead of creating anything when it can't tell
+  whether something already exists — previously a failed lookup could re-create
+  every highlight of a book or add a second Annotations table.
+- **Lost edits.** An update that failed was never retried, because the sync
+  moved past it. Failed updates are now retried on the next sync.
+- **Highlights deleted in Notion** (moved to the trash) are recreated when they
+  change; before, they failed on every sync.
+- **Truncated and rejected text.** Text was cut at 2000 bytes, which dropped the
+  rest of long highlights and could split a character (umlauts, CJK, emoji)
+  into invalid text that Notion rejects. Long text is now stored in full.
+- **Frozen reader on a bad connection.** Request timeouts were not applied, so a
+  stalled connection could block KOReader for up to a minute per attempt. The
+  startup update check had the same problem.
+- **Crashes:** Sync All when `HOME` is unset; documents without metadata; a
+  damaged `config.json` stopping the plugin from loading at all; one broken book
+  aborting Sync All.
+- **Highlights made in the same second** (or without a timestamp) shared an ID,
+  so all but one were never synced.
+- **Books last opened before KOReader's 2024 annotation update** sent empty
+  rows; their highlights and notes are now converted correctly.
+- **Sync All progress** showed "page 1" for books it had to open; it now uses
+  the saved reading position.
+- **"Success!" despite failures:** failed highlights are now reported, for
+  single books and in the Sync All summary.
+- **Update prompt:** tapping outside the dialog permanently skipped that
+  version. There are now separate **Later** and **Skip this version** buttons.
+- The database picker now lists all databases (Notion paginates at 100) and
+  shows full titles.
+
+### Changed
+- **Sync All is much faster:** it reads book metadata from KOReader's saved book
+  settings instead of opening and parsing every book, and skips books without
+  local changes without contacting Notion.
+- **Safer updates:** every downloaded file is checked against GitHub's checksum
+  and every Lua file must compile before anything is replaced; files are staged
+  and swapped in together. A release whose version wasn't bumped is refused, so
+  it can't be offered in a loop.
+- Settings and credentials are written atomically, so a power loss can't leave a
+  truncated file. An unreadable sync cache is kept as `sync_state.lua.bad`
+  instead of being overwritten.
+- Rate limits: Notion's `Retry-After` is honored; GitHub's rate limit gives a
+  clear message instead of repeated retries. Server errors are retried with
+  increasing delays.
+- Readable error messages from Notion, with hints for an invalid token or a
+  database that isn't shared with the integration.
+- Full request bodies are only written to `notion_debug.log` when KOReader's
+  debug logging is on, and the log is rotated during long sessions too.
+
 ## [1.1.1] - 2026-08-23
 
 ### Fixed
@@ -64,6 +121,7 @@ First public release.
 - `config.json` and `notion_credentials.lua` are no longer shipped in the release
   archive, so installing an update over an existing installation preserves your settings.
 
+[1.2.0]: https://github.com/Erik262/notionsync.koplugin/releases/tag/v1.2.0
 [1.1.1]: https://github.com/Erik262/notionsync.koplugin/releases/tag/v1.1.1
 [1.1.0]: https://github.com/Erik262/notionsync.koplugin/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Erik262/notionsync.koplugin/releases/tag/v1.0.0
