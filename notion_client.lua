@@ -15,9 +15,10 @@ local NotionClient = {}
 
 local MAX_TEXT_UNITS = 2000      -- Notion's limit per text object
 local MAX_RICH_TEXT_ITEMS = 100  -- Notion's limit per rich_text array
+local MAX_OPTION_LENGTH = 100    -- Notion's limit for select / multi-select names
 local MAX_ATTEMPTS = 5
 local MAX_BACKOFF = 8            -- seconds
-local MAX_RETRY_AFTER = 10       -- cap on honoring a 429 Retry-After header
+local MAX_RETRY_AFTER = 65       -- Notion's rate limit window is 60 seconds
 
 local REPLACEMENT_CHAR = "\239\191\189"  -- U+FFFD
 
@@ -63,7 +64,8 @@ end
 -- rejects request bodies that are not valid UTF-8.
 function NotionClient.splitText(text, max_units)
     max_units = max_units or MAX_TEXT_UNITS
-    text = tostring(text or "")
+    -- Control characters (some PDFs contain them) are not valid Notion text.
+    text = tostring(text or ""):gsub("\r\n?", "\n"):gsub("[%z\1-\8\11\12\14-\31\127]", "")
     local chunks, parts, units = {}, {}, 0
     local len = #text
     local i = 1
@@ -119,13 +121,32 @@ function NotionClient.richText(text)
     return items
 end
 
--- Normalize a page title: single line, trimmed, valid UTF-8, within limits.
+-- Collapse whitespace so the text fits on a single line.
+local function singleLine(value)
+    return (tostring(value or ""):gsub("%s+", " "):match("^%s*(.-)%s*$"))
+end
+
+-- Normalize a page title: single line, valid UTF-8, within limits.
 local function sanitizeTitle(value)
-    local text = tostring(value or "")
-    text = text:gsub("[\r\n]+", " "):gsub("%s+", " ")
-    text = text:match("^%s*(.-)%s*$") or ""
-    if text == "" then text = "Unknown Title" end
-    return NotionClient.splitText(text)[1]
+    return NotionClient.splitText(singleLine(value))[1] or "Unknown Title"
+end
+
+-- A valid name for a select or multi-select option, or nil. Notion doesn't
+-- allow commas in them.
+function NotionClient.optionName(value)
+    return NotionClient.splitText(singleLine(tostring(value or ""):gsub(",", "")), MAX_OPTION_LENGTH)[1]
+end
+
+-- The text of a rich_text or title array as returned by Notion.
+function NotionClient.plainText(items)
+    if type(items) ~= "table" then return "" end
+    local parts = {}
+    for _, item in ipairs(items) do
+        if type(item.plain_text) == "string" then
+            parts[#parts + 1] = item.plain_text
+        end
+    end
+    return table.concat(parts)
 end
 
 -- Encode a Lua string as a JSON string literal. Used where the request body is
@@ -146,15 +167,14 @@ end
 -- HTTP
 -- =========================================================
 
--- Network errors that can only happen before the request reached Notion
--- (name resolution, refused/unreachable connection, TLS handshake). Retrying
--- these can never duplicate a write. Anything else — notably a timeout or a
--- dropped connection while waiting for the response — is ambiguous.
+-- Network errors that can only happen before the request reached Notion, so
+-- retrying can never apply a write twice. Anything else is ambiguous. That
+-- includes "wantread": LuaSec reports it for a timeout during the handshake
+-- but also for one while waiting for the response to a request already sent.
 local PRE_SEND_ERRORS = {
     "host not found", "name or service not known", "no address associated",
-    "temporary failure in name resolution", "name resolution",
-    "connection refused", "network is unreachable", "no route to host",
-    "wantread", "wantwrite", "handshake",
+    "name resolution", "connection refused", "network is unreachable",
+    "no route to host",
 }
 
 local function isPreSendError(err)
@@ -163,6 +183,11 @@ local function isPreSendError(err)
         if e:find(pattern, 1, true) then return true end
     end
     return false
+end
+
+-- Newer KOReader versions verify certificates. Retrying doesn't help.
+local function isCertificateError(err)
+    return tostring(err or ""):lower():find("certificate", 1, true) ~= nil
 end
 
 -- Whether repeating the request is harmless. Creates (POST /pages,
@@ -177,23 +202,35 @@ local function backoffDelay(attempt)
     return math.min(2 ^ (attempt - 1), MAX_BACKOFF)
 end
 
--- Turn a Notion error response into a readable message.
--- Notion errors look like {"object":"error","status":400,"code":"...","message":"..."}.
-local function describeHttpError(status, body, endpoint)
-    local msg = "HTTP " .. tostring(status)
+-- Read a Notion error response. Returns a readable message and an info table
+-- (see NotionClient:request).
+local function parseHttpError(status, body, endpoint)
+    local info = { status = status }
+    local msg = "HTTP " .. status
+
     local ok, decoded = pcall(json.decode, body)
-    if ok and type(decoded) == "table" and decoded.message then
-        if decoded.code then msg = msg .. " " .. tostring(decoded.code) end
-        msg = msg .. ": " .. tostring(decoded.message)
-    elseif body and body ~= "" then
+    if ok and type(decoded) == "table" then
+        if type(decoded.code) == "string" then info.code = decoded.code end
+        if type(decoded.message) == "string" then msg = decoded.message .. " (" .. msg .. ")" end
+        local extra = decoded.additional_data
+        if type(extra) == "table" then
+            info.block_limit = type(extra.block_limit) == "string"
+            info.blocked = extra.rate_limit_reason == "public_api_request_blocked"
+            if type(extra.committed_resource_id) == "string" then
+                info.committed_id = extra.committed_resource_id
+            end
+            info.retry_after = tonumber(extra.retry_after)
+        end
+    elseif body ~= "" then
         msg = msg .. ": " .. body:sub(1, 200)
     end
+
     if status == 401 then
-        msg = msg .. " (check your Notion token)"
+        msg = msg .. "\nCheck your Notion token."
     elseif status == 404 and endpoint:find("^/databases/") then
-        msg = msg .. " (is the database shared with your integration?)"
+        msg = msg .. "\nIs the database shared with your integration?"
     end
-    return msg
+    return msg, info
 end
 
 -- One HTTPS round trip with KOReader's timeouts applied.
@@ -221,23 +258,43 @@ function NotionClient:new(config)
         version = resolveNotionVersion(config),
         api_url = "https://api.notion.com/v1",
         config = config,
-        cache = {
-            databases = {},
-            pages = {},
-            missing_pages = {},
-        }
     }
     setmetatable(o, self)
     self.__index = self
+    o:clearCaches()
     return o
+end
+
+-- Forget everything read from Notion, so changes made there are picked up.
+function NotionClient:clearCaches()
+    self.cache = { databases = {}, pages = {} }
+end
+
+-- Set how to wait between attempts: wait_func(seconds) returns false if the
+-- user wants to stop. Without one, waiting blocks the UI.
+function NotionClient:setWaiter(wait_func)
+    self.wait_func = wait_func
+end
+
+function NotionClient:wait(seconds)
+    if self.wait_func then
+        return self.wait_func(seconds) ~= false
+    end
+    socket.sleep(seconds)
+    return true
 end
 
 -- Send a request to the Notion API.
 --   body: a Lua table (JSON-encoded here) or an already encoded JSON string.
 -- Returns the decoded response on success, or nil, message, info where
---   info.status    HTTP status (nil for network errors)
---   info.ambiguous true if a non-idempotent request may have been applied
---                  even though no response was received
+--   info.status       HTTP status (nil if there was no response)
+--   info.code         Notion's error code
+--   info.network      true if Notion could not be reached
+--   info.ambiguous    true if a create may have been applied even though it
+--                     was not confirmed; check before trying again
+--   info.committed_id ID of an object that was created despite the error
+--   info.block_limit  true if the workspace has used up its free blocks
+--   info.stopped      true if the user stopped the job
 function NotionClient:request(method, endpoint, body)
     local url = self.api_url .. endpoint
     local headers = {
@@ -268,81 +325,69 @@ function NotionClient:request(method, endpoint, body)
     end
 
     local idempotent = isIdempotent(method, endpoint)
-    local response_str, status, last_err = "", nil, nil
+    local message, info
 
     for attempt = 1, MAX_ATTEMPTS do
         local chunks = {}
+        -- TLS settings are left to KOReader, which knows whether the device
+        -- has the certificates needed to verify the connection.
         local params = {
             url = url,
             method = method,
             headers = headers,
             sink = socketutil and socketutil.table_sink(chunks) or ltn12.sink.table(chunks),
-            protocol = "any",
-            options = {"all", "no_sslv2", "no_sslv3"},
-            verify = "none",
         }
         if json_body then
             params.source = ltn12.source.string(json_body)
         end
 
-        local code, resp_headers_or_err = performRequest(params)
-        response_str = table.concat(chunks)
-        status = code
-        local is_last = (attempt == MAX_ATTEMPTS)
+        local status, headers_or_err = performRequest(params)
+        local response = table.concat(chunks)
+        local retry, delay = false, backoffDelay(attempt)
 
-        if code == 200 then
-            break
-        elseif code == nil then
-            last_err = resp_headers_or_err
-            if not idempotent and not isPreSendError(last_err) then
-                -- The request may have been applied; the caller must check
-                -- before trying again.
-                logger.warn("Network error on " .. method .. " " .. endpoint
-                    .. " (not retried, may have been applied): " .. tostring(last_err))
-                return nil, "Network error: " .. tostring(last_err), { ambiguous = true }
+        if status == 200 then
+            if response == "" then return {} end
+            local ok, decoded = pcall(json.decode, response)
+            if ok and type(decoded) == "table" then return decoded end
+            logger.err("Unreadable response: " .. tostring(decoded) .. "\n" .. response)
+            -- The request itself succeeded, so a create has been applied.
+            return nil, "Could not read Notion's response", { status = status, ambiguous = not idempotent }
+        elseif not status then
+            message, info = "Could not reach Notion: " .. headers_or_err, { network = true }
+            if isCertificateError(headers_or_err) then
+                message = message .. "\nCheck that the date and time on your device are correct."
+            elseif idempotent or isPreSendError(headers_or_err) then
+                retry = true
+            else
+                info.ambiguous = true
             end
-            logger.warn("Network error (attempt " .. attempt .. "/" .. MAX_ATTEMPTS .. "): " .. tostring(last_err))
-            if not is_last then socket.sleep(backoffDelay(attempt)) end
-        elseif code == 429 then
-            local retry_after = tonumber(resp_headers_or_err and resp_headers_or_err["retry-after"])
-            local delay = math.min(retry_after or backoffDelay(attempt), MAX_RETRY_AFTER)
-            logger.warn("Rate limited (attempt " .. attempt .. "/" .. MAX_ATTEMPTS .. "), waiting " .. delay .. "s")
-            if not is_last then socket.sleep(delay) end
-        elseif code >= 500 then
-            if not idempotent then
-                logger.warn("HTTP " .. code .. " on " .. method .. " " .. endpoint .. " (not retried, may have been applied)")
-                return nil, describeHttpError(code, response_str, endpoint), { status = code, ambiguous = true }
-            end
-            logger.warn("HTTP " .. code .. " (attempt " .. attempt .. "/" .. MAX_ATTEMPTS .. ")")
-            if not is_last then socket.sleep(backoffDelay(attempt)) end
         else
-            break  -- other 4xx: the request itself is wrong, retrying won't help
+            message, info = parseHttpError(status, response, endpoint)
+            if status == 429 or status == 529 then
+                -- Not processed, so any request can be repeated.
+                delay = tonumber(headers_or_err and headers_or_err["retry-after"]) or info.retry_after or delay
+                retry = not info.blocked and delay <= MAX_RETRY_AFTER
+            elseif status == 409 then
+                retry = true  -- conflict: nothing was saved
+            elseif status >= 500 then
+                retry = idempotent
+                info.ambiguous = not idempotent
+            end
+        end
+
+        logger.warn(string.format("%s %s failed (attempt %d/%d): %s",
+            method, endpoint, attempt, MAX_ATTEMPTS, message))
+        if not retry or attempt == MAX_ATTEMPTS then break end
+        if not self:wait(delay) then
+            info.stopped = true
+            break
         end
     end
 
-    if status == nil then
-        logger.err("Network error on " .. method .. " " .. endpoint .. ": " .. tostring(last_err))
-        return nil, "Network error: " .. tostring(last_err), {}
+    if info.status and info.status >= 400 and info.status < 500 and json_body then
+        logger.err("SENT BODY: " .. json_body)
     end
-
-    if status ~= 200 then
-        local message = describeHttpError(status, response_str, endpoint)
-        logger.err(message .. " from " .. method .. " " .. endpoint)
-        logger.err("RESPONSE: " .. response_str)
-        if json_body then
-            logger.err("SENT BODY: " .. json_body)
-        end
-        return nil, message, { status = status }
-    end
-
-    if response_str == "" then return {} end
-    local ok, decoded = pcall(json.decode, response_str)
-    if not ok or type(decoded) ~= "table" then
-        logger.err("JSON decode failed: " .. tostring(decoded))
-        logger.err("RAW RESPONSE: " .. response_str)
-        return nil, "Could not read Notion's response", { status = status }
-    end
-    return decoded
+    return nil, message, info
 end
 
 -- True if an error from updating/archiving a page means the page is gone
@@ -350,15 +395,21 @@ end
 function NotionClient.isGoneError(err, info)
     local status = info and info.status
     if status == 404 then return true end
-    if status == 400 and tostring(err):lower():find("archived", 1, true) then return true end
-    return false
+    local text = tostring(err):lower()
+    return status == 400 and (text:find("archived", 1, true) or text:find("in trash", 1, true)) ~= nil
+end
+
+-- True if the object was moved to the trash in Notion.
+function NotionClient.isTrashed(object)
+    return object.archived == true or object.in_trash == true
 end
 
 -- =========================================================
 -- API
 -- =========================================================
 
--- All databases shared with the integration (Notion's search is paginated).
+-- All databases shared with the integration, except the annotation tables that
+-- this plugin creates on every book page. (Notion's search is paginated.)
 function NotionClient:listDatabases()
     local results, cursor = {}, nil
     repeat
@@ -367,7 +418,9 @@ function NotionClient:listDatabases()
         local res, err, info = self:request("POST", "/search", body)
         if not res then return nil, err, info end
         for _, item in ipairs(res.results or {}) do
-            results[#results + 1] = item
+            if not (type(item.properties) == "table" and item.properties.HighlightID) then
+                results[#results + 1] = item
+            end
         end
         cursor = res.has_more and res.next_cursor or nil
     until not cursor
@@ -397,57 +450,49 @@ function NotionClient:getPage(page_id)
     return self:request("GET", "/pages/" .. page_id)
 end
 
+-- The name of the books database's title column ("Name" unless renamed).
+function NotionClient:getTitleColumn()
+    local db = self:getDatabase(self.database_id)
+    for name, prop in pairs(db and db.properties or {}) do
+        if prop.type == "title" then return name end
+    end
+    return "Name"
+end
+
 function NotionClient:findPage(title)
     if not self.database_id then return nil, "No Database Selected" end
     local safe_title = sanitizeTitle(title)
-    if self.cache.pages[safe_title] ~= nil then
+    if self.cache.pages[safe_title] then
         return self.cache.pages[safe_title]
     end
-    if self.cache.missing_pages[safe_title] then
-        return nil
-    end
 
-    local query = { filter = { property = "Name", title = { equals = safe_title } } }
+    local query = { filter = { property = self:getTitleColumn(), title = { equals = safe_title } } }
     local res, err, info = self:request("POST", "/databases/" .. self.database_id .. "/query", query)
     if not res then return nil, err, info end
-    if res.results and #res.results > 0 then
-        self.cache.pages[safe_title] = res.results[1]
-        self.cache.missing_pages[safe_title] = nil
-        return res.results[1]
-    end
-    self.cache.missing_pages[safe_title] = true
-    return nil
+    local page = res.results and res.results[1]
+    self.cache.pages[safe_title] = page
+    return page
 end
 
 function NotionClient:clearPageCache(title)
-    if title then
-        local safe_title = sanitizeTitle(title)
-        self.cache.pages[safe_title] = nil
-        self.cache.missing_pages[safe_title] = nil
-    end
+    self.cache.pages[sanitizeTitle(title)] = nil
 end
 
 function NotionClient:createPage(title, extra_props)
     if not self.database_id then return nil, "No Database Selected" end
     local safe_title = sanitizeTitle(title)
-    local properties = {
-        Name = { title = {{ text = { content = safe_title } }} }
-    }
-
-    if extra_props then
-        for k, v in pairs(extra_props) do
-            properties[k] = v
-        end
+    local properties = {}
+    for k, v in pairs(extra_props or {}) do
+        properties[k] = v
     end
+    properties[self:getTitleColumn()] = { title = {{ text = { content = safe_title } }} }
 
-    local body = {
+    local res, err, info = self:request("POST", "/pages", {
         parent = { database_id = self.database_id },
-        properties = properties
-    }
-    local res, err, info = self:request("POST", "/pages", body)
+        properties = properties,
+    })
     if res then
         self.cache.pages[safe_title] = res
-        self.cache.missing_pages[safe_title] = nil
     end
     return res, err, info
 end
@@ -491,7 +536,23 @@ function NotionClient:createInlineDatabase(parent_page_id, title)
         .. '}'
 
     logger.info("Creating inline DB on page " .. parent_page_id .. " with title '" .. title .. "'")
-    return self:request("POST", "/databases", body_json)
+    local res, err, info = self:request("POST", "/databases", body_json)
+    if res and res.id then
+        self.cache.databases[res.id] = res
+    end
+    return res, err, info
+end
+
+-- Add a text column to a database. Returns the updated database.
+function NotionClient:addTextColumn(database_id, name)
+    -- Encoded by hand: the JSON library can't tell an empty object from an
+    -- empty array.
+    local res, err, info = self:request("PATCH", "/databases/" .. database_id,
+        '{"properties":{' .. jsonString(name) .. ':{"rich_text":{}}}}')
+    if res then
+        self.cache.databases[database_id] = res
+    end
+    return res, err, info
 end
 
 function NotionClient:queryDatabaseRows(database_id, options)

@@ -6,6 +6,8 @@ notion_credentials.lua
 config.json
 sync_state.lua
 
-# Debug / diagnostic artifacts written at runtime.
-notion_debug.log
-LOADED_OK
+# Logs, backups and temporary files written at runtime.
+notion_debug.log*
+*.bad
+*.tmp
+*.new

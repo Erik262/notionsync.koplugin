@@ -8,15 +8,15 @@
 - **Efficient Incremental Sync**: Only new or changed highlights are synced. Re-syncing a book with no changes makes zero annotation API calls.
 - **Full-Length Text in Any Language**: Long highlights and notes are split across Notion's 2000-character text blocks instead of being cut off, without ever breaking umlauts, CJK characters or emoji.
 - **HighlightID Tracking**: Each annotation carries a unique ID for reliable matching. If local sync state is lost, the plugin recovers by reading IDs from Notion — no duplicates.
-- **Orphan Cleanup**: Highlights deleted locally are automatically archived in Notion on the next sync.
+- **Orphan Cleanup**: Highlights deleted locally are moved to the trash in Notion on the next sync.
 - **Self-Healing**: If a row is deleted in Notion manually, the plugin detects the 404 and recreates it. If a book page or annotations database is deleted, the plugin recreates them.
 - **Rich Metadata Sync**: Automatically fills in Authors, ISBN, Progress, Language, Pages, and Start Reading date (if those columns exist in your books database). Metadata is only updated when values actually change.
-- **Live Progress Display**: Shows real-time progress during sync (e.g. "Syncing 10 / 115") with running counters for new, updated, and failed highlights.
+- **Live Progress Display**: Shows progress during sync (e.g. "Syncing 10 / 115") with counters for new, updated, and failed highlights. Tap the popup to stop; the next sync continues from there.
 - **Managed Wi-Fi**: If Wi-Fi is off, the plugin turns it on for the sync and off again afterward.
 - **In-App Updates**: Update the plugin on-device over Wi-Fi — no computer needed. NotionSync checks GitHub for new releases and prompts you to update or skip.
 - **Gesture Support**: Assign sync to a tap gesture for one-tap syncing.
 - **Bulk Sync**: Sync all books from KOReader history without opening each one — metadata comes from KOReader's saved book settings. Pre-filters to books that actually have annotations, and skips books without changes without contacting Notion. Highlights from books not opened since KOReader's 2024 annotation format change are converted automatically.
-- **Network Resilience**: Real timeouts, so a bad connection can't freeze the reader; retries with increasing delays that respect Notion's rate limits; and duplicate-safe writes — if a response is lost, the plugin checks Notion before creating anything again. Highlights that fail to sync are retried automatically on the next sync. Uses `Connection: close` to prevent socket exhaustion.
+- **Network Resilience**: Retries failed requests, waits when Notion asks to slow down, and stops cleanly when the connection is lost. Whatever is missing is synced next time, without creating duplicates.
 - **Debug Logging**: API requests and errors are logged to `notion_debug.log` in the plugin folder (auto-rotates at 256 KB). Full request bodies are only logged when KOReader's debug logging is enabled.
 
 ## Notion Setup
@@ -179,8 +179,9 @@ If sync gets into a bad state, use **Tools** > **NotionSync** > **Reset Sync Sta
 ## Troubleshooting
 
 - **"Plugin not configured"**: Set your Notion token and select a database in Settings.
-- **DNS / network errors**: The Kobo's network stack can exhaust sockets. The plugin retries up to 5 times with increasing delays and gives up on a stalled connection instead of freezing the reader. Make sure Wi-Fi signal is stable.
-- **"Synced with errors"**: Some highlights couldn't be written to Notion. They are retried automatically on the next sync; details are in `notion_debug.log`.
+- **"Could not reach Notion"**: Make sure the Wi-Fi signal is stable. If the message mentions a certificate, check that the date and time on your device are correct.
+- **"This workspace has used all of its free blocks"**: Notion limits free workspaces. New highlights can only be added after upgrading the plan or removing members from the workspace.
+- **"Synced with errors" / "Sync interrupted"**: Some highlights couldn't be written to Notion. The message shows the reason, and the next sync tries them again. Details are in `notion_debug.log`.
 - **`sync_state.lua.bad` in the plugin folder**: The local sync cache was unreadable, so it was set aside. The next sync rebuilds it from Notion without creating duplicates; the `.bad` file can be deleted.
 - **Duplicates after reset**: Should not happen — the plugin recovers row mappings from HighlightID. If it does, check `notion_debug.log` for errors.
 - **Missing columns in Notion**: The plugin only populates columns that exist in your database. Add the columns from the table above if you want metadata filled in.

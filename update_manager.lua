@@ -1,105 +1,84 @@
--- update_manager.lua
--- Network layer for the in-app updater. Talks to the GitHub REST API to find
--- the latest release and download the files that make up the plugin.
---
--- Mirrors the TLS/options used by notion_client.lua, which is known to work on
--- Kobo's limited network stack. All requests set a User-Agent header because
--- the GitHub API rejects requests without one (HTTP 403).
+-- In-app updates: finds the latest GitHub release, downloads and verifies its
+-- files, and installs them. (GitHub rejects requests without a User-Agent.)
 
 local https = require("ssl.https")
 local ltn12 = require("ltn12")
 local socket = require("socket")
 local json = require("json")
 local logger = require("custom_logger")
+local FileUtils = require("file_utils")
 
 -- Real timeouts (LuaSec ignores per-request ones; see notion_client.lua).
--- Without them the silent startup check could freeze KOReader for a minute.
 local has_socketutil, socketutil = pcall(require, "socketutil")
 if not has_socketutil then socketutil = nil end
 local has_sha2, sha2 = pcall(require, "ffi/sha2")
 if not has_sha2 then sha2 = nil end
 
-local UpdateManager = {
-    owner = "Erik262",
-    repo = "notionsync.koplugin",
-    user_agent = "NotionSync-KOReader-Updater",
-    max_retries = 4,
-    max_redirects = 5,
-}
+local API_URL = "https://api.github.com/repos/Erik262/notionsync.koplugin"
+local USER_AGENT = "NotionSync-KOReader-Updater"
+local MAX_ATTEMPTS = 4
+local MAX_REDIRECTS = 5
+
+local UpdateManager = {}
 
 -- Perform a single HTTPS GET (following redirects), collecting the body.
 -- Returns body on success, or nil, err, http_status (nil for network errors).
-local function http_get_once(url, accept_json)
-    local headers = { ["User-Agent"] = UpdateManager.user_agent }
+local function httpGetOnce(url, accept_json)
+    local headers = { ["User-Agent"] = USER_AGENT }
     if accept_json then
         headers["Accept"] = "application/vnd.github+json"
     end
 
-    local current = url
-    for _ = 1, UpdateManager.max_redirects do
+    for _ = 1, MAX_REDIRECTS do
         local chunks = {}
         if socketutil then
             socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
         end
-        local ok, res, code, rheaders = pcall(https.request, {
-            url = current,
+        local ok, res, code, resp_headers = pcall(https.request, {
+            url = url,
             method = "GET",
             headers = headers,
             sink = socketutil and socketutil.table_sink(chunks) or ltn12.sink.table(chunks),
-            -- Match notion_client.lua's TLS settings (works on Kobo).
-            options = { "all", "no_sslv2", "no_sslv3" },
         })
         if socketutil then socketutil:reset_timeout() end
 
-        if not ok then
-            return nil, "request failed: " .. tostring(res)
-        end
-        if not res then
-            return nil, "request failed: " .. tostring(code)
-        end
+        if not ok then return nil, tostring(res) end
+        if type(code) ~= "number" then return nil, tostring(code) end
 
-        if code == 301 or code == 302 or code == 303 or code == 307 or code == 308 then
-            local loc = rheaders and (rheaders.location or rheaders.Location)
-            if not loc or loc == "" then
-                return nil, "redirect without Location header"
+        local body = table.concat(chunks)
+        if code == 200 then
+            return body
+        elseif code == 301 or code == 302 or code == 303 or code == 307 or code == 308 then
+            url = resp_headers and resp_headers.location
+            if not url or not url:find("^https://") then
+                return nil, "invalid redirect", code
             end
-            current = loc
-        elseif code == 200 then
-            return table.concat(chunks)
+        elseif code == 403 and body:lower():find("rate limit", 1, true) then
+            return nil, "GitHub's rate limit was reached; try again in an hour", code
         else
-            local body = table.concat(chunks)
-            if code == 403 and body:lower():find("rate limit", 1, true) then
-                return nil, "GitHub's rate limit was reached; try again in an hour", code
-            end
-            return nil, "HTTP " .. tostring(code) .. (body ~= "" and (": " .. body:sub(1, 160)) or ""), code
+            return nil, "HTTP " .. code .. (body ~= "" and (": " .. body:sub(1, 160)) or ""), code
         end
     end
-
     return nil, "too many redirects"
 end
 
--- GET with retries for transient network failures (Kobo sockets are flaky).
--- max_attempts defaults to UpdateManager.max_retries; pass 1 for a quick,
--- non-blocking single try (used by the silent startup check).
-function UpdateManager.get(url, accept_json, max_attempts)
-    max_attempts = max_attempts or UpdateManager.max_retries
-    local last_err
-    for attempt = 1, max_attempts do
-        local body, err, status = http_get_once(url, accept_json)
-        if body then
-            return body
-        end
-        last_err = err
+-- GET with retries for transient failures.
+--   opts.single_try  don't retry
+--   opts.wait        function(seconds): how to wait between attempts
+local function httpGet(url, accept_json, opts)
+    opts = opts or {}
+    local attempts = opts.single_try and 1 or MAX_ATTEMPTS
+    local err, status
+    for attempt = 1, attempts do
+        local body
+        body, err, status = httpGetOnce(url, accept_json)
+        if body then return body end
+        logger.warn("Update: GET " .. url .. " failed (attempt " .. attempt .. "): " .. tostring(err))
         -- A 4xx answer (not found, rate limited) won't change on retry.
-        if status and status >= 400 and status < 500 then
-            break
-        end
-        logger.warn("NotionSync update: GET failed (attempt " .. attempt .. "): " .. tostring(err))
-        if attempt < max_attempts then
-            socket.sleep(2)
-        end
+        if status and status >= 400 and status < 500 then break end
+        if attempt < attempts then (opts.wait or socket.sleep)(2) end
     end
-    return nil, last_err
+    return nil, err
 end
 
 -- Parse a version string like "v1.2.3-beta.4" into release numbers { 1, 2, 3 }
@@ -172,69 +151,21 @@ function UpdateManager.isNewer(latest, current)
     return UpdateManager.compareVersions(latest, current) > 0
 end
 
--- Fetch metadata for the latest published release.
--- Returns { tag, name, body, html_url } or nil, err.
-function UpdateManager.getLatestRelease(single_try)
-    local url = string.format(
-        "https://api.github.com/repos/%s/%s/releases/latest",
-        UpdateManager.owner, UpdateManager.repo)
-    local body, err = UpdateManager.get(url, true, single_try and 1 or nil)
-    if not body then
-        return nil, err
-    end
-
+-- Fetch the tag of the latest published release (prereleases are ignored).
+-- Returns tag, or nil, err. opts: see httpGet.
+function UpdateManager.getLatestTag(opts)
+    local body, err = httpGet(API_URL .. "/releases/latest", true, opts)
+    if not body then return nil, err end
     local ok, data = pcall(json.decode, body)
-    if not ok or type(data) ~= "table" or not data.tag_name then
-        return nil, "could not parse release info"
+    if not ok or type(data) ~= "table" or type(data.tag_name) ~= "string" then
+        return nil, "could not read the release information"
     end
-
-    return {
-        tag = data.tag_name,
-        name = data.name,
-        body = data.body,
-        html_url = data.html_url,
-    }
+    return data.tag_name
 end
 
--- List the top-level files in the repo at a given ref (tag/branch/sha).
--- Returns an array of { name = ..., url = <raw download url> } or nil, err.
-function UpdateManager.listReleaseFiles(ref)
-    local url = string.format(
-        "https://api.github.com/repos/%s/%s/contents?ref=%s",
-        UpdateManager.owner, UpdateManager.repo, ref)
-    local body, err = UpdateManager.get(url, true)
-    if not body then
-        return nil, err
-    end
-
-    local ok, data = pcall(json.decode, body)
-    if not ok or type(data) ~= "table" then
-        return nil, "could not parse file list"
-    end
-
-    local files = {}
-    for _, item in ipairs(data) do
-        if type(item) == "table" and item.type == "file"
-                and item.name and item.download_url then
-            files[#files + 1] = { name = item.name, url = item.download_url, sha = item.sha }
-        end
-    end
-
-    if #files == 0 then
-        return nil, "no files found for " .. tostring(ref)
-    end
-    return files
-end
-
--- Download a single file's raw contents. Returns content (string) or nil, err.
-function UpdateManager.fetchFile(url)
-    return UpdateManager.get(url, false)
-end
-
--- Git's ID for a file's contents: SHA-1 of "blob <size>\0<content>". The
--- contents API reports it for every file, so each download can be checked for
--- truncation or corruption before it is installed. Returns nil if SHA-1 is not
--- available on this KOReader build.
+-- Git's ID for a file's contents: SHA-1 of "blob <size>\0<content>". GitHub
+-- reports it for every file, so each download can be checked for truncation or
+-- corruption. Returns nil if SHA-1 is not available on this KOReader build.
 function UpdateManager.gitBlobSha(content)
     if not (sha2 and sha2.sha1) then return nil end
     return tostring(sha2.sha1("blob " .. #content .. "\0" .. content)):lower()
@@ -243,6 +174,99 @@ end
 -- The PLUGIN_VERSION a downloaded main.lua declares, or nil.
 function UpdateManager.declaredVersion(main_lua)
     return ("\n" .. main_lua):match('[\r\n]local PLUGIN_VERSION%s*=%s*"([^"]+)"')
+end
+
+local function verify(name, data, expected_sha)
+    local actual_sha = UpdateManager.gitBlobSha(data)
+    if actual_sha and type(expected_sha) == "string" and actual_sha ~= expected_sha:lower() then
+        return nil, name .. " was corrupted in transit"
+    end
+    if name:find("%.lua$") then
+        local chunk, err = loadstring(data, "=" .. name)
+        if not chunk then return nil, name .. " does not compile: " .. tostring(err) end
+    end
+    return true
+end
+
+-- Download and verify all files of a release into memory.
+--   opts.installed_version  refuse a release that is not newer than this
+--   opts.on_progress        function(index, count, name)
+--   opts.wait               see httpGet
+-- Returns a list of { name, data }, or nil, err.
+function UpdateManager.download(tag, opts)
+    local body, err = httpGet(API_URL .. "/contents?ref=" .. tag, true, opts)
+    if not body then return nil, err end
+    local ok, listing = pcall(json.decode, body)
+    if not ok or type(listing) ~= "table" then
+        return nil, "could not read the list of files"
+    end
+
+    local entries = {}
+    for _, item in ipairs(listing) do
+        if type(item) == "table" and item.type == "file" and type(item.download_url) == "string" then
+            if not tostring(item.name):find("^[%w_.][%w_.-]*$") or item.name:find("..", 1, true) then
+                return nil, "unexpected file name in release: " .. tostring(item.name)
+            end
+            entries[#entries + 1] = item
+        end
+    end
+
+    local files, by_name = {}, {}
+    for i, item in ipairs(entries) do
+        if opts.on_progress then opts.on_progress(i, #entries, item.name) end
+        local data, get_err = httpGet(item.download_url, false, opts)
+        if not data then
+            return nil, "could not download " .. item.name .. ": " .. tostring(get_err)
+        end
+        local valid, verify_err = verify(item.name, data, item.sha)
+        if not valid then return nil, verify_err end
+        files[i] = { name = item.name, data = data }
+        by_name[item.name] = data
+    end
+
+    if not (by_name["main.lua"] and by_name["_meta.lua"]) then
+        return nil, tag .. " does not look like a NotionSync release"
+    end
+    -- A release whose main.lua wasn't bumped would be offered again after
+    -- installing it, forever.
+    local declared = UpdateManager.declaredVersion(by_name["main.lua"])
+    if not declared or not UpdateManager.isNewer(declared, opts.installed_version) then
+        return nil, tag .. " contains version " .. tostring(declared)
+            .. ", which is not newer than " .. tostring(opts.installed_version)
+    end
+    return files
+end
+
+-- Install downloaded files. All of them are written next to the current ones
+-- first, so a failed write (e.g. full storage) changes nothing.
+-- Returns true, or nil, err.
+function UpdateManager.install(files, plugin_dir)
+    local function discardStaged()
+        for _, file in ipairs(files) do os.remove(plugin_dir .. "/" .. file.name .. ".new") end
+    end
+
+    for _, file in ipairs(files) do
+        local ok, err = FileUtils.write(plugin_dir .. "/" .. file.name .. ".new", file.data)
+        if not ok then
+            discardStaged()
+            return nil, "could not write " .. file.name .. ": " .. tostring(err)
+        end
+    end
+
+    -- main.lua goes last: it is the file that needs all the others.
+    table.sort(files, function(a, b)
+        return a.name ~= "main.lua" and b.name == "main.lua"
+    end)
+    for _, file in ipairs(files) do
+        local path = plugin_dir .. "/" .. file.name
+        local ok, err = os.rename(path .. ".new", path)
+        if not ok then
+            discardStaged()
+            return nil, "could not replace " .. file.name .. " (" .. tostring(err)
+                .. "). Please reinstall the plugin manually."
+        end
+    end
+    return true
 end
 
 return UpdateManager

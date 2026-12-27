@@ -1,51 +1,43 @@
+-- Text of the popup shown while syncing.
+
 local SyncProgressDialog = {}
 
-local STAGE_LABELS = {
-    preparing = "Preparing...",
-    enabling_wifi = "Turning Wi-Fi on...",
-    waiting_for_wifi = "Waiting for Wi-Fi...",
-    syncing_changes = "Syncing",
-    disabling_wifi = "Turning Wi-Fi off...",
-    complete = "Done",
-    failed = "Failed",
-}
+local MAX_NAME_LENGTH = 40
 
-function SyncProgressDialog.buildMessage(input)
-    input = input or {}
-    local is_bulk = (input.mode == "bulk")
+-- Shorten a name without cutting a multi-byte character in half.
+local function shorten(name)
+    if #name <= MAX_NAME_LENGTH then return name end
+    return name:sub(1, MAX_NAME_LENGTH - 3):gsub("[\192-\255]?[\128-\191]*$", "") .. "..."
+end
+
+-- The file name without its folder and extension.
+function SyncProgressDialog.bookName(file_path)
+    return (((file_path or ""):match("([^/]+)$") or ""):gsub("%.[^%.]+$", ""))
+end
+
+-- info: { book, book_number, book_count, current, total, new, updated, failed }
+function SyncProgressDialog.buildMessage(info)
     local lines = {}
 
-    -- Line 1: stage + highlight progress
-    local stage = STAGE_LABELS[input.stage] or "Working..."
-    if input.progress_current and input.progress_total and input.progress_total > 0 then
-        stage = stage .. "  " .. input.progress_current .. " / " .. input.progress_total
-    end
-    table.insert(lines, stage)
-
-    -- Line 2: book name (only in bulk mode)
-    if is_bulk and input.current_book and input.current_book ~= "" then
-        local name = input.current_book:gsub("%.[^%.]+$", "")  -- strip extension
-        if #name > 40 then name = name:sub(1, 37) .. "..." end
-        if input.total_books and input.total_books > 0 then
-            local book_num = (input.completed_books or 0) + 1
-            table.insert(lines, "Book " .. book_num .. "/" .. input.total_books .. ": " .. name)
-        else
-            table.insert(lines, name)
-        end
+    if (info.total or 0) > 0 then
+        lines[#lines + 1] = "Syncing  " .. info.current .. " / " .. info.total
+    else
+        lines[#lines + 1] = "Syncing..."
     end
 
-    -- Line 3: counters
-    local parts = {}
-    local new_c = input.new_count or 0
-    local upd_c = input.updated_count or 0
-    local fail_c = input.failed_count or 0
-    if new_c > 0 then table.insert(parts, "New: " .. new_c) end
-    if upd_c > 0 then table.insert(parts, "Updated: " .. upd_c) end
-    if fail_c > 0 then table.insert(parts, "Failed: " .. fail_c) end
-    if #parts > 0 then
-        table.insert(lines, table.concat(parts, "  "))
+    local name = shorten(info.book or "")
+    if info.book_count then
+        name = "Book " .. info.book_number .. "/" .. info.book_count .. ": " .. name
     end
+    lines[#lines + 1] = name
 
+    local counts = {}
+    if (info.new or 0) > 0 then counts[#counts + 1] = "New: " .. info.new end
+    if (info.updated or 0) > 0 then counts[#counts + 1] = "Updated: " .. info.updated end
+    if (info.failed or 0) > 0 then counts[#counts + 1] = "Failed: " .. info.failed end
+    if #counts > 0 then lines[#lines + 1] = table.concat(counts, "  ") end
+
+    lines[#lines + 1] = "\nTap to stop"
     return table.concat(lines, "\n")
 end
 

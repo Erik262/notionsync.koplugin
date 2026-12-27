@@ -5,6 +5,35 @@ All notable changes to NotionSync are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Duplicate rows** when Notion answered too slowly, when a sync was started
+  twice, when a sync was cut short, or after closing and reopening a book.
+  Existing exact duplicates are removed after **Reset Sync State**.
+- **Highlights deleted by mistake:** two books with the same title removed each
+  other's rows. Moved or renamed books now keep their rows.
+- **Wi-Fi:** the plugin gave up before the device had connected.
+- **Lost connection:** a sync could block the reader for many minutes. It now
+  stops and continues the next time.
+- **Missed edits** after a time zone or clock change, or after the sync state was
+  lost. Notes deleted in KOReader are now also deleted in Notion.
+- Books with several authors, a renamed title column, or deleted columns in the
+  annotations table no longer break the sync.
+- "Start Reading" is always the date of the first highlight.
+- A damaged credentials file is kept instead of being overwritten.
+
+### Changed
+- The reader stays responsive during a sync, and tapping the popup stops it.
+- The settings screen shows the current values and the installed version.
+- Error messages stay on screen and say what went wrong, including Notion's
+  limit for free workspaces.
+- Secure connections are verified if your KOReader version supports it.
+- If all highlights of a book are gone, the plugin asks before removing them from
+  Notion.
+- The database picker no longer lists the annotation tables of your books.
+- After an update, the plugin offers to restart KOReader.
+
 ## [1.2.0] - 2026-09-23
 
 A reliability and performance release: no functional changes to how highlights

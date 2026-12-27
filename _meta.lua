@@ -1,12 +1,11 @@
 local _ = require("gettext")
 
--- KOReader reads plugin metadata from this file. It is REQUIRED: without it
--- `description` is nil and the Plugin management menu errors out.
---
--- Keep this minimal. PluginLoader merges every key in here over the values set
--- in main.lua, so do NOT define `version` — that would clobber PLUGIN_VERSION
--- and break the in-app updater. (`name` is deprecated and ignored.)
+-- Plugin metadata shown in KOReader's plugin management. Required: KOReader
+-- loads this file instead of main.lua while the plugin is disabled.
 return {
     fullname = _("NotionSync"),
     description = _([[Syncs your book highlights and notes to a Notion database.]]),
+    -- Must be the same as PLUGIN_VERSION in main.lua. Read by the App Store
+    -- plugin to tell whether an update is available.
+    version = "1.2.0",
 }
