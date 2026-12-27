@@ -33,7 +33,7 @@ local UpdateManager = require("update_manager")
 -- Installed plugin version. MUST be bumped to match each GitHub release tag
 -- (here and in _meta.lua), otherwise the in-app updater cannot tell when a
 -- newer release is available.
-local PLUGIN_VERSION = "1.2.0"
+local PLUGIN_VERSION = "1.3.0"
 
 local DEFAULT_NOTION_VERSION = "2022-06-28"
 local UPDATE_CHECK_INTERVAL = 24 * 60 * 60

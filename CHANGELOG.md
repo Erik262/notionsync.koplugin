@@ -5,7 +5,7 @@ All notable changes to NotionSync are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-27
 
 ### Fixed
 - **Duplicate rows** when Notion answered too slowly, when a sync was started
@@ -150,6 +150,7 @@ First public release.
 - `config.json` and `notion_credentials.lua` are no longer shipped in the release
   archive, so installing an update over an existing installation preserves your settings.
 
+[1.3.0]: https://github.com/Erik262/notionsync.koplugin/releases/tag/v1.3.0
 [1.2.0]: https://github.com/Erik262/notionsync.koplugin/releases/tag/v1.2.0
 [1.1.1]: https://github.com/Erik262/notionsync.koplugin/releases/tag/v1.1.1
 [1.1.0]: https://github.com/Erik262/notionsync.koplugin/releases/tag/v1.1.0
