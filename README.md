@@ -185,3 +185,7 @@ If sync gets into a bad state, use **Tools** > **NotionSync** > **Reset Sync Sta
 - **`sync_state.lua.bad` in the plugin folder**: The local sync cache was unreadable, so it was set aside. The next sync rebuilds it from Notion without creating duplicates; the `.bad` file can be deleted.
 - **Duplicates after reset**: Should not happen — the plugin recovers row mappings from HighlightID. If it does, check `notion_debug.log` for errors.
 - **Missing columns in Notion**: The plugin only populates columns that exist in your database. Add the columns from the table above if you want metadata filled in.
+
+## Credits
+
+Originally based on [notionsync.koplugin](https://github.com/CezaryPukownik/notionsync.koplugin) by Cezary Pukownik. Now developed independently.
